@@ -204,7 +204,8 @@ typedef struct {
     Agent *agent;        /* the tool-using AI */
     LlmClient *rllm;     /* the optional second, reasoning-only model the agent can consult */
     TextView think;      /* what the models reasoned (the "AI thinking" window) */
-    int think_open, think_auto_opened, think_started, think_src, think_seen_version;
+    int think_open, think_auto_opened, think_started, think_src;
+    unsigned think_seen_version;
     unsigned think_turn;
     char ag_id[64], ag_summary[300];
     int ag_awaiting, ag_answer; /* an edit waits for approval; the answer button pressed (1 yes, 2 no, 3 allow all) */
@@ -1971,7 +1972,10 @@ static int code_row_height(const struct nk_context *ctx)
     return (int)ctx->style.font->height + 2;
 }
 
-static void draw_lines(struct nk_context *ctx, TextView *tv, const char *id, float height, float width)
+/* `follow` (a pointer to the version last scrolled to) keeps the view at the end while text streams in. The offset must be
+ * the real end of the content: one past it makes the list view start beyond the last row and draw nothing that frame,
+ * which showed as flicker on every chunk. */
+static void draw_lines(struct nk_context *ctx, TextView *tv, const char *id, float height, float width, unsigned *follow)
 {
     static const char sample[] = "0123456789abcdefghijklmnopqrstuvwxyz ";
     struct nk_list_view v;
@@ -1982,6 +1986,12 @@ static void draw_lines(struct nk_context *ctx, TextView *tv, const char *id, flo
     int row_h = code_row_height(ctx);
     float old_sp = ctx->style.window.spacing.y;
     tv_layout(tv, cols);
+    if (follow && *follow != (unsigned)tv->version) {
+        float view = (height > 40 ? height : 40) - 6.0f;
+        float end = (float)tv->nlines * (float)row_h - view;
+        nk_group_set_scroll(ctx, id, 0, (nk_uint)(end > 0 ? end : 0));
+        *follow = (unsigned)tv->version;
+    }
     nk_layout_row_dynamic(ctx, height > 40 ? height : 40, 1);
     ctx->style.window.spacing.y = 0; /* dense rows for code/log text */
     if (nk_list_view_begin(ctx, &v, id, NK_WINDOW_BORDER, row_h, tv->nlines)) {
@@ -2685,11 +2695,7 @@ static void pane_llm(struct nk_context *ctx, int row_h)
         }
     }
 
-    if (g.chat.version != g.chat_seen_version) { /* follow the stream */
-        nk_group_set_scroll(ctx, "chat", 0, (nk_uint)(g.chat.nlines * code_row_height(ctx)));
-        g.chat_seen_version = g.chat.version;
-    }
-    draw_lines(ctx, &g.chat, "chat", r.h - rows_h - 28, r.w);
+    draw_lines(ctx, &g.chat, "chat", r.h - rows_h - 28, r.w, &g.chat_seen_version);
 
     if (g.ag_awaiting) { /* the AI proposes an edit: show exactly what it is and ask */
         char text[480];
@@ -2754,11 +2760,7 @@ static void draw_think(struct nk_context *ctx, int w, int h, int row_h)
                                "here while the agent works; so does the second 'reasoner' model if one is set in Settings. "
                                "Models that do not reason leave this empty.");
         } else {
-            if (g.think.version != g.think_seen_version) { /* follow the stream */
-                nk_group_set_scroll(ctx, "think_log", 0, (nk_uint)(g.think.nlines * code_row_height(ctx)));
-                g.think_seen_version = g.think.version;
-            }
-            draw_lines(ctx, &g.think, "think_log", r.h - ((float)row_h + 2 + sp) - 12, r.w);
+            draw_lines(ctx, &g.think, "think_log", r.h - ((float)row_h + 2 + sp) - 12, r.w, &g.think_seen_version);
         }
     }
     nk_end(ctx);
