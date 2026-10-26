@@ -1,0 +1,3407 @@
+/* Jix: three-pane Win32/GDI front end.
+ *
+ *   left   : function symbols fetched from the PyGhidra bridge
+ *   centre : decompiled pseudocode (original / refactored / annotated)
+ *   right  : local-LLM analysis stream, with buttons that inject results
+ *            back into the centre pane
+ *
+ * Single-threaded. All sockets are non-blocking and are pumped once per frame
+ * between Win32 message dispatch and Nuklear drawing, so the UI never waits on
+ * Ghidra or the model.
+ */
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#include <commdlg.h>
+#include <shlobj.h>
+
+#include <stdarg.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+#define NK_INCLUDE_FIXED_TYPES
+#define NK_INCLUDE_STANDARD_IO
+#define NK_INCLUDE_STANDARD_VARARGS
+#define NK_INCLUDE_DEFAULT_ALLOCATOR
+#define NK_IMPLEMENTATION
+#define NK_GDI_IMPLEMENTATION
+#include "nuklear.h"
+#include "nuklear_gdi.h"
+
+#include "agent.h"
+#include "analysis.h"
+#include "bridge_client.h"
+#include "bridge_proc.h"
+#include "find.h"
+#include "highlight.h"
+#include "llm.h"
+#include "mcp.h"
+#include "probe.h"
+#include "settings.h"
+#include "textview.h"
+#include "workspace.h"
+
+#define LIST_PAGE 2000
+#define HISTORY_MAX 8
+#define WS_POLL_MS 500u
+
+typedef struct {
+    char name[96];
+    char addr[24];
+    unsigned long long a; /* addr as a number */
+    unsigned size;
+} Func;
+
+#define HIST_MAX 32
+#define SUI_TAB_CONN 0
+#define SUI_TAB_TOOLS 1
+#define SUI_TAB_EDITOR 2
+
+typedef enum { BAR_NONE, BAR_FIND, BAR_GOTO } BarMode;
+
+/* The Settings window edits a draft copy; nothing changes until Apply / Save. */
+typedef struct {
+    int open;
+    int tab;
+    Settings d;
+    char bridge_port[8], llm_port[8], ctx[8], temp[8], steps[8], maxtok[8];
+    int show_key;
+    int prev_provider;
+    char err[240];
+    char note[160]; /* "Saved." etc. */
+    char ghidra_found[520], bridge_found[520], python_found[300]; /* what auto-detection resolves to */
+    char detect_key[800];                                         /* the inputs those results belong to */
+    int ghidra_ok, bridge_ok;
+} SettingsUi;
+
+typedef struct {
+    char path[200]; /* relative to the workspace root, '/'-separated */
+    unsigned long long size;
+} WsFile;
+
+typedef enum {
+    ACT_NONE,
+    ACT_OPEN_FOLDER,
+    ACT_OPEN_FILE,
+    ACT_REFRESH,
+    ACT_CLOSE_PROGRAM,
+    ACT_SAVE_CODE,
+    ACT_SAVE_LOG,
+    ACT_SETTINGS,
+    ACT_FIND,
+    ACT_GOTO,
+    ACT_FIND_NEXT,
+    ACT_FIND_PREV,
+    ACT_BACK,
+    ACT_FORWARD,
+    ACT_ZOOM_IN,
+    ACT_ZOOM_OUT,
+    ACT_ZOOM_RESET,
+    ACT_RUN_TOOL, /* tool index in App.action_arg */
+    ACT_SHORTCUTS,
+    ACT_RESTART_BRIDGE,
+    ACT_BRIDGE_LOG,
+    ACT_THINKING,
+    ACT_NOTES,
+    ACT_EXPORT_REPORT,
+    ACT_SAVE_REPORT,
+    ACT_UNDO_LAST,
+    ACT_AI_TOOLS,
+    ACT_ESCAPE
+} Action;
+typedef enum { TAB_FILES, TAB_FUNCTIONS } LeftTab;
+
+/* Workspace: a folder of binaries on the bridge's machine, and the one program open in it. */
+typedef struct {
+    char root[WS_PATH_MAX];
+    char state[16];     /* idle | loading | ready | error (as reported by the bridge) */
+    char program[200];  /* open program, relative to root */
+    char loading[200];
+    char last_error[256];
+    char loaded[200];   /* program the function list on screen belongs to */
+    char pending_open[WS_PATH_MAX]; /* file to open once the folder is set (Open File...) */
+    char start_folder[WS_PATH_MAX]; /* --workspace */
+    char opening[WS_PATH_MAX];      /* folder of the workspace_open in flight */
+
+    WsFile *files;
+    int nfiles, files_cap, truncated;
+    int *filtered, nfiltered;
+    char filter[64], filter_applied[64];
+    int files_version, filter_version;
+    int show_all;
+
+    RecentList recent;
+    char recent_file[MAX_PATH];
+    LeftTab tab;
+    Action action;
+    int action_arg;
+    int polling, poll_inflight;
+    uint64_t poll_at;
+} Workspace;
+
+typedef enum { VIEW_ORIGINAL, VIEW_REFACTORED, VIEW_ANNOTATED } ViewMode;
+
+typedef struct {
+    BridgeClient bridge;
+    LlmClient *llm;
+    FILE *trace;
+    int trace_id;
+
+    char program[96];
+    Func *funcs;
+    int nfuncs, funcs_cap, funcs_total;
+    int *filtered, nfiltered;
+    char filter[64], filter_applied[64];
+    int funcs_version, filter_version;
+    int selected;
+    int list_gen; /* bumped per program so late list pages from the previous one are dropped */
+
+    char cur_name[96], cur_addr[24];
+    int decompiling;
+    char *orig_code, *shown_code;
+    ViewMode view;
+    TextView code, chat;
+    int code_scroll_reset;
+    unsigned chat_seen_version;
+
+    /* editor-style features of the code pane */
+    struct {
+        BarMode mode;
+        char text[64];    /* find text */
+        char gtext[64];   /* go-to text */
+        char applied[64]; /* find text the current match/count were computed for */
+        char msg[96];
+        int cur_row;      /* display row of the current match, -1 none */
+        int count;
+        unsigned seen_version; /* code view version the count belongs to */
+        int focus, scroll_to;
+        int goto_row, scroll_to_row; /* highlighted row after "go to line"; -1 none */
+        unsigned goto_version;
+    } bar;
+    char hist[HIST_MAX][24]; /* visited function addresses, oldest first */
+    int hist_n, hist_pos, hist_nav;
+    unsigned char *hl_blk;   /* per display row: starts inside a block comment */
+    int *hl_line;            /* per display row: logical line number */
+    int hl_cap, hl_rows, hl_cols;
+    unsigned hl_version;
+
+    Settings settings;
+    char settings_file[MAX_PATH];
+    SettingsUi sui;
+    Probe probe_bridge, probe_model;
+    int zoom_applied;
+
+    /* Notes & edit history window (what is saved in the program, and Undo) */
+    int nw_open, nw_tab, nw_stale;
+    uint64_t nw_next_ms;
+    cJSON *nw_notes, *nw_journal;
+    char nw_filter[64], nw_filter_seen[64], nw_msg[200], nw_detail[700];
+    char *report_text;
+    int ctx_act, ctx_idx; /* a function-list context-menu choice, applied between frames */
+    int cm_open, cm_fresh, cm_idx;
+    float cm_x, cm_y;     /* where the right-click menu was opened */
+
+    Agent *agent;        /* the tool-using AI */
+    LlmClient *rllm;     /* the optional second, reasoning-only model the agent can consult */
+    TextView think;      /* what the models reasoned (the "AI thinking" window) */
+    int think_open, think_auto_opened, think_started, think_src, think_seen_version;
+    unsigned think_turn;
+    char ag_id[64], ag_summary[300];
+    int ag_awaiting, ag_answer; /* an edit waits for approval; the answer button pressed (1 yes, 2 no, 3 allow all) */
+
+    BridgeProc bp;       /* the Ghidra bridge we launched, if any */
+    int bp_attempted, bp_reported;
+    uint64_t start_ms;
+    char exe_dir[MAX_PATH], data_dir[MAX_PATH]; /* data_dir: %APPDATA%\Jix */
+
+    const McpTool *run_tool; /* NULL while idle or in free-form chat */
+    int run_active;
+    char run_addr[24], run_name[96];
+    int reasoning;
+    cJSON *history;      /* free-form chat turns (role/content objects) */
+    char *assistant_acc; /* text of the assistant turn being streamed */
+    size_t acc_len, acc_cap;
+
+    RefactorResult refactor;
+    int has_refactor;
+    char refactor_addr[24];
+    OverflowResult overflow;
+    int has_overflow;
+    char overflow_addr[24];
+
+    Workspace ws;
+
+    char prompt[256];
+    char model[96];
+    char status[256];
+} App;
+
+static App g;
+static HWND g_wnd;
+static void think_toggle(void);
+static void reasoner_sync(void);
+static void notes_toggle(void);
+static void nw_clear(void);
+static void request_report(void);
+static void undo_last_edit(void);
+static void list_ai_tools(void);
+
+/* ---- small helpers ------------------------------------------------------ */
+
+static void set_status(const char *fmt, ...)
+{
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(g.status, sizeof g.status, fmt, ap);
+    va_end(ap);
+}
+
+static void chat_printf(const char *fmt, ...)
+{
+    char buf[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    tv_append(&g.chat, buf, strlen(buf));
+}
+
+static char *dup_str(const char *s)
+{
+    size_t n = strlen(s) + 1;
+    char *p = (char *)malloc(n);
+    if (p) memcpy(p, s, n);
+    return p;
+}
+
+static void copy_to_clipboard(const char *utf8)
+{
+    int wn = MultiByteToWideChar(CP_UTF8, 0, utf8, -1, NULL, 0);
+    HGLOBAL h;
+    if (wn <= 0 || !OpenClipboard(g_wnd)) return;
+    h = GlobalAlloc(GMEM_MOVEABLE, (SIZE_T)wn * sizeof(wchar_t));
+    if (h) {
+        wchar_t *w = (wchar_t *)GlobalLock(h);
+        MultiByteToWideChar(CP_UTF8, 0, utf8, -1, w, wn);
+        GlobalUnlock(h);
+        EmptyClipboard();
+        if (!SetClipboardData(CF_UNICODETEXT, h)) GlobalFree(h);
+    }
+    CloseClipboard();
+}
+
+/* ---- function list ------------------------------------------------------ */
+
+static int icontains(const char *hay, const char *needle)
+{
+    size_t n = strlen(needle), i;
+    if (!n) return 1;
+    for (i = 0; hay[i]; i++) {
+        size_t j = 0;
+        while (j < n && hay[i + j] && (hay[i + j] | 0x20) == (needle[j] | 0x20)) j++;
+        if (j == n) return 1;
+    }
+    return 0;
+}
+
+static void rebuild_filter(void)
+{
+    int i, n = 0;
+    free(g.filtered);
+    g.filtered = (int *)malloc((size_t)(g.nfuncs ? g.nfuncs : 1) * sizeof(int));
+    if (!g.filtered) {
+        g.nfiltered = 0;
+        return;
+    }
+    for (i = 0; i < g.nfuncs; i++)
+        if (icontains(g.funcs[i].name, g.filter) || icontains(g.funcs[i].addr, g.filter)) g.filtered[n++] = i;
+    g.nfiltered = n;
+    snprintf(g.filter_applied, sizeof g.filter_applied, "%s", g.filter);
+    g.filter_version = g.funcs_version;
+}
+
+static void funcs_reset(void)
+{
+    g.nfuncs = 0;
+    g.funcs_total = 0;
+    g.selected = -1;
+    g.funcs_version++;
+}
+
+static void funcs_add(const char *name, const char *addr, unsigned size)
+{
+    Func *f;
+    if (g.nfuncs == g.funcs_cap) {
+        int nc = g.funcs_cap ? g.funcs_cap * 2 : 1024;
+        Func *p = (Func *)realloc(g.funcs, (size_t)nc * sizeof *p);
+        if (!p) return;
+        g.funcs = p;
+        g.funcs_cap = nc;
+    }
+    f = &g.funcs[g.nfuncs++];
+    snprintf(f->name, sizeof f->name, "%s", name);
+    snprintf(f->addr, sizeof f->addr, "%s", addr);
+    if (!parse_hex(addr, &f->a)) f->a = 0;
+    f->size = size;
+}
+
+static void list_tag(char *buf, size_t n)
+{
+    snprintf(buf, n, "L%d", g.list_gen);
+}
+
+static void request_list_page(int offset)
+{
+    char tag[16];
+    cJSON *p = cJSON_CreateObject();
+    cJSON_AddNumberToObject(p, "offset", offset);
+    cJSON_AddNumberToObject(p, "limit", LIST_PAGE);
+    list_tag(tag, sizeof tag);
+    bridge_request(&g.bridge, BR_REQ_LIST, "list_functions", p, tag);
+}
+
+/* ---- centre pane state -------------------------------------------------- */
+
+static void show_code(const char *text, ViewMode mode)
+{
+    char *copy = dup_str(text);
+    if (!copy) return;
+    free(g.shown_code);
+    g.shown_code = copy;
+    g.view = mode;
+    tv_set(&g.code, g.shown_code);
+}
+
+/* ---- navigation history ------------------------------------------------- */
+
+static void hist_push(const char *addr)
+{
+    if (g.hist_pos >= 0 && g.hist_pos < g.hist_n && strcmp(g.hist[g.hist_pos], addr) == 0) return;
+    g.hist_n = g.hist_pos + 1; /* a new jump drops the "forward" entries */
+    if (g.hist_n == HIST_MAX) {
+        memmove(g.hist[0], g.hist[1], (HIST_MAX - 1) * sizeof g.hist[0]);
+        g.hist_n--;
+    }
+    snprintf(g.hist[g.hist_n++], sizeof g.hist[0], "%s", addr);
+    g.hist_pos = g.hist_n - 1;
+}
+
+static int find_func_by_addr(const char *addr)
+{
+    int i;
+    for (i = 0; i < g.nfuncs; i++)
+        if (strcmp(g.funcs[i].addr, addr) == 0) return i;
+    return -1;
+}
+
+static void select_function(int idx);
+
+/* dir -1 = back, +1 = forward through previously viewed functions */
+static void hist_go(int dir)
+{
+    int pos = g.hist_pos + dir, idx;
+    if (pos < 0 || pos >= g.hist_n) return;
+    idx = find_func_by_addr(g.hist[pos]);
+    if (idx < 0) return;
+    g.hist_pos = pos;
+    g.hist_nav = 1;
+    select_function(idx);
+    g.hist_nav = 0;
+}
+
+static void select_function(int idx)
+{
+    Func *f = &g.funcs[idx];
+    g.selected = idx;
+    if (!g.hist_nav) hist_push(f->addr);
+    snprintf(g.cur_name, sizeof g.cur_name, "%s", f->name);
+    snprintf(g.cur_addr, sizeof g.cur_addr, "%s", f->addr);
+    free(g.orig_code);
+    g.orig_code = NULL;
+    show_code("Decompiling...", VIEW_ORIGINAL);
+    g.code_scroll_reset = 1;
+    g.decompiling = 1;
+    /* free-form conversation belongs to one function */
+    cJSON_Delete(g.history);
+    g.history = cJSON_CreateArray();
+    {
+        cJSON *p = cJSON_CreateObject();
+        cJSON_AddStringToObject(p, "address", f->addr);
+        if (bridge_request(&g.bridge, BR_REQ_DECOMPILE, "decompile", p, f->addr) < 0) {
+            g.decompiling = 0;
+            show_code("Not connected to the Ghidra bridge.", VIEW_ORIGINAL);
+        }
+    }
+}
+
+/* ---- workspace ---------------------------------------------------------- */
+
+static int wide_to_utf8(const wchar_t *w, char *out, size_t n)
+{
+    return WideCharToMultiByte(CP_UTF8, 0, w, -1, out, (int)n, NULL, NULL) > 0;
+}
+
+static void ws_update_title(void)
+{
+    char base[WS_PATH_MAX], title[WS_PATH_MAX + 320];
+    wchar_t wide[WS_PATH_MAX + 320];
+    if (!g_wnd) return;
+    if (g.ws.root[0]) {
+        ws_basename(g.ws.root, base, sizeof base);
+        if (g.ws.program[0]) snprintf(title, sizeof title, "%s - %s - Jix", g.ws.program, base);
+        else snprintf(title, sizeof title, "%s - Jix", base);
+    } else {
+        snprintf(title, sizeof title, "Jix - offline binary analysis");
+    }
+    if (MultiByteToWideChar(CP_UTF8, 0, title, -1, wide, (int)(sizeof wide / sizeof wide[0])) > 0)
+        SetWindowTextW(g_wnd, wide);
+}
+
+static void ws_files_reset(void)
+{
+    g.ws.nfiles = 0;
+    g.ws.truncated = 0;
+    g.ws.files_version++;
+}
+
+static void ws_files_add(const char *path, unsigned long long size)
+{
+    WsFile *f;
+    if (g.ws.nfiles == g.ws.files_cap) {
+        int nc = g.ws.files_cap ? g.ws.files_cap * 2 : 256;
+        WsFile *p = (WsFile *)realloc(g.ws.files, (size_t)nc * sizeof *p);
+        if (!p) return;
+        g.ws.files = p;
+        g.ws.files_cap = nc;
+    }
+    f = &g.ws.files[g.ws.nfiles++];
+    snprintf(f->path, sizeof f->path, "%s", path);
+    f->size = size;
+}
+
+static void ws_rebuild_filter(void)
+{
+    int i, n = 0;
+    free(g.ws.filtered);
+    g.ws.filtered = (int *)malloc((size_t)(g.ws.nfiles ? g.ws.nfiles : 1) * sizeof(int));
+    if (!g.ws.filtered) {
+        g.ws.nfiltered = 0;
+        return;
+    }
+    for (i = 0; i < g.ws.nfiles; i++)
+        if (icontains(g.ws.files[i].path, g.ws.filter)) g.ws.filtered[n++] = i;
+    g.ws.nfiltered = n;
+    snprintf(g.ws.filter_applied, sizeof g.ws.filter_applied, "%s", g.ws.filter);
+    g.ws.filter_version = g.ws.files_version;
+}
+
+static void ws_request_list(void)
+{
+    cJSON *p = cJSON_CreateObject();
+    cJSON_AddBoolToObject(p, "all", g.ws.show_all);
+    bridge_request(&g.bridge, BR_REQ_WS_LIST, "workspace_list", p, "");
+}
+
+static void ws_request_status(const char *tag)
+{
+    if (bridge_request(&g.bridge, BR_REQ_WS_STATUS, "workspace_status", NULL, tag) >= 0 && !strcmp(tag, "poll"))
+        g.ws.poll_inflight = 1;
+}
+
+static void ws_open_folder(const char *path)
+{
+    cJSON *p = cJSON_CreateObject();
+    cJSON_AddStringToObject(p, "path", path);
+    snprintf(g.ws.opening, sizeof g.ws.opening, "%s", path);
+    if (bridge_request(&g.bridge, BR_REQ_WS_OPEN, "workspace_open", p, "") < 0) {
+        g.ws.pending_open[0] = '\0';
+        set_status("Not connected to the Ghidra bridge.");
+    }
+}
+
+static void ws_open_program(const char *rel)
+{
+    cJSON *p = cJSON_CreateObject();
+    cJSON_AddStringToObject(p, "path", rel);
+    if (bridge_request(&g.bridge, BR_REQ_WS_PROGRAM, "workspace_open_program", p, "open") < 0)
+        set_status("Not connected to the Ghidra bridge.");
+}
+
+static void clear_program_view(void)
+{
+    if (g.agent) agent_reset(g.agent); /* what the AI learned belonged to the previous program */
+    nw_clear();
+    funcs_reset();
+    g.list_gen++;
+    g.program[0] = '\0';
+    g.hist_n = 0;
+    g.hist_pos = -1;
+    g.bar.cur_row = -1;
+    g.cur_name[0] = g.cur_addr[0] = '\0';
+    g.decompiling = 0;
+    free(g.orig_code);
+    g.orig_code = NULL;
+    show_code("Select a function from the list.", VIEW_ORIGINAL);
+}
+
+static void load_program_functions(void)
+{
+    clear_program_view();
+    bridge_request(&g.bridge, BR_REQ_INFO, "program_info", NULL, "");
+    request_list_page(0);
+}
+
+static void json_str(const cJSON *o, const char *key, char *dst, size_t n)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    snprintf(dst, n, "%s", cJSON_IsString(v) && v->valuestring ? v->valuestring : "");
+}
+
+/* Adopt a workspace_status result (root / state / program / loading / error). */
+static void ws_apply_status(const cJSON *st)
+{
+    char root[WS_PATH_MAX], err[sizeof g.ws.last_error];
+    int root_changed;
+    json_str(st, "root", root, sizeof root);
+    json_str(st, "state", g.ws.state, sizeof g.ws.state);
+    json_str(st, "program", g.ws.program, sizeof g.ws.program);
+    json_str(st, "loading", g.ws.loading, sizeof g.ws.loading);
+    json_str(st, "error", err, sizeof err);
+
+    root_changed = strcmp(root, g.ws.root) != 0;
+    snprintf(g.ws.root, sizeof g.ws.root, "%s", root);
+    if (root_changed) {
+        ws_files_reset();
+        if (root[0]) {
+            ws_request_list();
+            recent_add(&g.ws.recent, root);
+            recent_save(&g.ws.recent, g.ws.recent_file);
+            g.ws.tab = TAB_FILES;
+        }
+    }
+
+    if (g.ws.program[0] && strcmp(g.ws.program, g.ws.loaded) != 0) {
+        snprintf(g.ws.loaded, sizeof g.ws.loaded, "%s", g.ws.program);
+        snprintf(g.settings.last_root, sizeof g.settings.last_root, "%s", g.ws.root);
+        snprintf(g.settings.last_program, sizeof g.settings.last_program, "%s", g.ws.program);
+        settings_save(&g.settings, g.settings_file);
+        load_program_functions();
+        g.ws.tab = TAB_FUNCTIONS;
+    } else if (!g.ws.program[0] && g.ws.loaded[0]) {
+        g.ws.loaded[0] = '\0';
+        clear_program_view();
+    }
+
+    g.ws.polling = strcmp(g.ws.state, "loading") == 0;
+    if (g.ws.polling) {
+        g.ws.poll_at = nb_now_ms() + WS_POLL_MS;
+        set_status("Opening %s - analysis can take minutes for large binaries...", g.ws.loading);
+    }
+    if (err[0] && strcmp(err, g.ws.last_error) != 0) set_status("Open failed: %s", err);
+    snprintf(g.ws.last_error, sizeof g.ws.last_error, "%s", err);
+    ws_update_title();
+}
+
+static void ws_tick(void)
+{
+    if (g.ws.polling && !g.ws.poll_inflight && nb_now_ms() >= g.ws.poll_at) ws_request_status("poll");
+}
+
+/* -- native dialogs -- */
+
+static int CALLBACK browse_cb(HWND h, UINT msg, LPARAM lp, LPARAM data)
+{
+    (void)lp;
+    if (msg == BFFM_INITIALIZED && data) SendMessageW(h, BFFM_SETSELECTIONW, TRUE, data);
+    return 0;
+}
+
+static int pick_folder(char *out, size_t n)
+{
+    BROWSEINFOW bi;
+    wchar_t disp[MAX_PATH], init[WS_PATH_MAX], path[MAX_PATH];
+    LPITEMIDLIST pidl;
+    int ok = 0;
+    memset(&bi, 0, sizeof bi);
+    bi.hwndOwner = g_wnd;
+    bi.pszDisplayName = disp;
+    bi.lpszTitle = L"Open a folder of binaries";
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+    if (g.ws.root[0] && MultiByteToWideChar(CP_UTF8, 0, g.ws.root, -1, init, WS_PATH_MAX) > 0) {
+        bi.lpfn = browse_cb;
+        bi.lParam = (LPARAM)init;
+    }
+    pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return 0;
+    if (SHGetPathFromIDListW(pidl, path)) ok = wide_to_utf8(path, out, n);
+    CoTaskMemFree(pidl);
+    return ok;
+}
+
+static int pick_file(char *out, size_t n)
+{
+    OPENFILENAMEW ofn;
+    wchar_t file[MAX_PATH] = L"";
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_wnd;
+    ofn.lpstrFilter = L"Binaries\0*.dll;*.exe;*.sys;*.drv;*.ocx;*.cpl;*.so;*.dylib;*.elf;*.bin\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = L"Open a binary";
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    return GetOpenFileNameW(&ofn) && wide_to_utf8(file, out, n);
+}
+
+/* Menu items and shortcuts only record an action; it runs between frames, because a modal
+ * dialog must not open in the middle of building a Nuklear frame. */
+static void run_extra_action(Action a, int *dialog); /* editor / settings actions, defined below */
+
+static void run_action(struct nk_context *ctx)
+{
+    Action a = g.ws.action;
+    char path[WS_PATH_MAX];
+    int dialog = 0;
+    g.ws.action = ACT_NONE;
+    switch (a) {
+    case ACT_OPEN_FOLDER:
+        dialog = 1;
+        if (pick_folder(path, sizeof path)) ws_open_folder(path);
+        break;
+    case ACT_OPEN_FILE:
+        dialog = 1;
+        if (pick_file(path, sizeof path)) {
+            char *slash = strrchr(path, '\\');
+            if (!slash) slash = strrchr(path, '/');
+            if (slash) {
+                snprintf(g.ws.pending_open, sizeof g.ws.pending_open, "%s", slash + 1);
+                if (slash == path + 2 && path[1] == ':') slash++; /* keep the root slash: "C:\" */
+                *slash = '\0';
+                ws_open_folder(path);
+            }
+        }
+        break;
+    case ACT_REFRESH:
+        if (g.ws.root[0]) ws_request_list();
+        break;
+    case ACT_CLOSE_PROGRAM:
+        g.settings.last_program[0] = '\0'; /* closed on purpose: do not reopen it next time */
+        settings_save(&g.settings, g.settings_file);
+        bridge_request(&g.bridge, BR_REQ_WS_PROGRAM, "workspace_close_program", NULL, "close");
+        break;
+    case ACT_NONE:
+        break;
+    default:
+        run_extra_action(a, &dialog);
+        break;
+    }
+    if (dialog) { /* the dialog swallowed the button-up: release it for Nuklear */
+        POINT pt;
+        GetCursorPos(&pt);
+        ScreenToClient(g_wnd, &pt);
+        nk_input_begin(ctx);
+        nk_input_button(ctx, NK_BUTTON_LEFT, pt.x, pt.y, 0);
+        nk_input_end(ctx);
+    }
+}
+
+/* ---- editor features, settings, external tools --------------------------- */
+
+static void bridge_restart(void);
+static void show_bridge_log(void);
+static void sui_detect(SettingsUi *u);
+
+static struct nk_context *g_ctx;
+static GdiFont *g_font;
+static int g_dpi = 96;
+
+static void apply_zoom(int pct)
+{
+    GdiFont *nf;
+    if (pct < ZOOM_MIN) pct = ZOOM_MIN;
+    if (pct > ZOOM_MAX) pct = ZOOM_MAX;
+    if (pct == g.zoom_applied) return;
+    nf = nk_gdifont_create("Consolas", 15 * g_dpi * pct / (96 * 100));
+    if (!nf) return;
+    nk_gdi_set_font(nf);
+    nk_gdifont_del(g_font);
+    g_font = nf;
+    g.zoom_applied = pct;
+    g.settings.zoom_pct = pct;
+}
+
+static int write_text_file(const char *utf8_path, const char *text)
+{
+    wchar_t wide[WS_PATH_MAX + 8];
+    FILE *f;
+    size_t n = strlen(text);
+    int ok;
+    if (MultiByteToWideChar(CP_UTF8, 0, utf8_path, -1, wide, (int)(sizeof wide / sizeof wide[0])) <= 0) return -1;
+    f = _wfopen(wide, L"wb");
+    if (!f) return -1;
+    ok = fwrite(text, 1, n, f) == n;
+    ok &= fclose(f) == 0;
+    return ok ? 0 : -1;
+}
+
+static int pick_save_file(const char *default_name, char *out, size_t n)
+{
+    OPENFILENAMEW ofn;
+    wchar_t file[MAX_PATH] = L"";
+    MultiByteToWideChar(CP_UTF8, 0, default_name, -1, file, MAX_PATH);
+    memset(&ofn, 0, sizeof ofn);
+    ofn.lStructSize = sizeof ofn;
+    ofn.hwndOwner = g_wnd;
+    ofn.lpstrFilter = L"C source\0*.c\0Text\0*.txt\0All files\0*.*\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"c";
+    ofn.lpstrTitle = L"Save as";
+    ofn.Flags = OFN_OVERWRITEPROMPT | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR | OFN_EXPLORER;
+    return GetSaveFileNameW(&ofn) && wide_to_utf8(file, out, n);
+}
+
+static void save_text(const char *what, const char *default_name, const char *text)
+{
+    char path[WS_PATH_MAX];
+    if (!text || !*text) {
+        set_status("Nothing to save.");
+        return;
+    }
+    if (!pick_save_file(default_name, path, sizeof path)) return;
+    if (write_text_file(path, text) == 0) set_status("Saved %s to %s", what, path);
+    else set_status("Could not write %s", path);
+}
+
+/* -- find / go to -- */
+
+static void bar_open(BarMode m)
+{
+    g.bar.mode = m;
+    g.bar.focus = 1;
+    g.bar.msg[0] = '\0';
+}
+
+static void find_step(int forward)
+{
+    if (!g.bar.text[0]) return;
+    g.bar.cur_row = find_next_row(&g.code, g.bar.text, g.bar.cur_row, forward);
+    g.bar.scroll_to = g.bar.cur_row >= 0;
+}
+
+static void do_goto(void)
+{
+    unsigned long long v = 0;
+    GotoKind k = parse_goto(g.bar.gtext, &v);
+    int i, found = -1;
+    g.bar.msg[0] = '\0';
+    if (k == GOTO_NONE) {
+        snprintf(g.bar.msg, sizeof g.bar.msg, "Enter a line number, a 0x address or a function name.");
+    } else if (k == GOTO_LINE) {
+        int r;
+        for (r = 0; r < g.hl_rows; r++)
+            if (g.hl_line[r] == (int)v) break;
+        if (r >= g.hl_rows || !g.shown_code) {
+            snprintf(g.bar.msg, sizeof g.bar.msg, "No line %llu.", v);
+        } else {
+            g.bar.goto_row = r;
+            g.bar.goto_version = g.code.version;
+            g.bar.scroll_to_row = r;
+            g.bar.mode = BAR_NONE;
+        }
+    } else {
+        if (k == GOTO_ADDRESS) {
+            for (i = 0; i < g.nfuncs; i++)
+                if (g.funcs[i].a == v || (g.funcs[i].size && v > g.funcs[i].a && v < g.funcs[i].a + g.funcs[i].size)) {
+                    found = i;
+                    break;
+                }
+            if (found < 0) snprintf(g.bar.msg, sizeof g.bar.msg, "No function contains 0x%llx.", v);
+        } else {
+            for (i = 0; i < g.nfuncs && found < 0; i++)
+                if (_stricmp(g.funcs[i].name, g.bar.gtext) == 0) found = i;
+            for (i = 0; i < g.nfuncs && found < 0; i++)
+                if (icontains(g.funcs[i].name, g.bar.gtext)) found = i;
+            if (found < 0) snprintf(g.bar.msg, sizeof g.bar.msg, "No function named like '%s'.", g.bar.gtext);
+        }
+        if (found >= 0) {
+            select_function(found);
+            g.ws.tab = TAB_FUNCTIONS;
+            g.bar.mode = BAR_NONE;
+        }
+    }
+}
+
+/* -- external tools -- */
+
+static int launch_command(const char *cmd_utf8)
+{
+    wchar_t wide[2048];
+    STARTUPINFOW si;
+    PROCESS_INFORMATION pi;
+    if (MultiByteToWideChar(CP_UTF8, 0, cmd_utf8, -1, wide, (int)(sizeof wide / sizeof wide[0])) <= 0) return -1;
+    memset(&si, 0, sizeof si);
+    si.cb = sizeof si;
+    if (!CreateProcessW(NULL, wide, NULL, NULL, FALSE, 0, NULL, NULL, &si, &pi)) return -1;
+    CloseHandle(pi.hThread);
+    CloseHandle(pi.hProcess);
+    return 0;
+}
+
+static void run_tool(int i)
+{
+    const ExtTool *t;
+    char file[WS_PATH_MAX * 2] = "", code[MAX_PATH * 2] = "", cmd[1024];
+    char *c;
+    if (i < 0 || i >= SETTINGS_TOOLS_MAX || !g.settings.tools[i].cmd[0]) return;
+    t = &g.settings.tools[i];
+    if (strstr(t->cmd, "{file}")) {
+        if (!g.ws.root[0] || !g.ws.program[0]) {
+            set_status("%s needs an open program ({file}); open one first.", t->name);
+            return;
+        }
+        snprintf(file, sizeof file, "%s\\%s", g.ws.root, g.ws.program);
+        for (c = file; *c; c++)
+            if (*c == '/') *c = '\\';
+    }
+    if (strstr(t->cmd, "{code}")) {
+        char tmp[MAX_PATH];
+        if (!g.shown_code || !g.orig_code) {
+            set_status("%s needs decompiled code ({code}); select a function first.", t->name);
+            return;
+        }
+        GetTempPathA(sizeof tmp, tmp);
+        snprintf(code, sizeof code, "%sjix_code.c", tmp);
+        if (write_text_file(code, g.shown_code) < 0) {
+            set_status("Could not write the temporary code file %s", code);
+            return;
+        }
+    }
+    if (expand_tool_command(t->cmd, file, code, g.cur_name, g.cur_addr, cmd, sizeof cmd) < 0) {
+        set_status("%s: command too long, or a value contains a quote character.", t->name);
+        return;
+    }
+    if (launch_command(cmd) < 0) set_status("Could not start %s: %s", t->name, cmd);
+    else set_status("Started %s.", t->name[0] ? t->name : cmd);
+}
+
+/* -- settings -- */
+
+static void sui_fill_buffers(SettingsUi *u)
+{
+    snprintf(u->bridge_port, sizeof u->bridge_port, "%d", u->d.bridge_port);
+    snprintf(u->llm_port, sizeof u->llm_port, "%d", u->d.llm.port);
+    snprintf(u->ctx, sizeof u->ctx, "%d", u->d.llm.num_ctx);
+    snprintf(u->maxtok, sizeof u->maxtok, "%d", u->d.llm.max_tokens);
+    snprintf(u->temp, sizeof u->temp, "%.2f", u->d.llm.temperature);
+    snprintf(u->steps, sizeof u->steps, "%d", u->d.agent_max_steps);
+}
+
+static void sui_open(void)
+{
+    SettingsUi *u = &g.sui;
+    u->d = g.settings;
+    sui_fill_buffers(u);
+    sui_detect(u);
+    u->show_key = 0;
+    u->err[0] = u->note[0] = '\0';
+    u->open = 1;
+    if (g_ctx) {
+        nk_window_show(g_ctx, "settings", NK_SHOWN);
+        nk_window_set_focus(g_ctx, "settings");
+    }
+}
+
+static int sui_collect(SettingsUi *u, char *err, size_t n)
+{
+    double temp = atof(u->temp);
+    u->d.bridge_port = atoi(u->bridge_port);
+    u->d.llm.port = atoi(u->llm_port);
+    u->d.llm.num_ctx = atoi(u->ctx);
+    u->d.llm.max_tokens = atoi(u->maxtok);
+    if (temp < 0.0 || temp > 2.0) {
+        snprintf(err, n, "Temperature must be between 0 and 2.");
+        return -1;
+    }
+    u->d.llm.temperature = temp;
+    u->d.agent_max_steps = atoi(u->steps);
+    if (u->d.agent_max_steps < 1 || u->d.agent_max_steps > 50) {
+        snprintf(err, n, "Agent max steps must be between 1 and 50.");
+        return -1;
+    }
+    return settings_validate(&u->d, err, n);
+}
+
+static int llm_connection_changed(const LlmConfig *a, const LlmConfig *b)
+{
+    return a->provider != b->provider || a->port != b->port || strcmp(a->host, b->host) != 0 ||
+           strcmp(a->path, b->path) != 0 || strcmp(a->api_key, b->api_key) != 0;
+}
+
+static void reset_workspace_state(void)
+{
+    g.ws.root[0] = g.ws.state[0] = g.ws.program[0] = g.ws.loading[0] = g.ws.loaded[0] = '\0';
+    g.ws.last_error[0] = g.ws.pending_open[0] = '\0';
+    g.ws.polling = g.ws.poll_inflight = 0;
+    ws_files_reset();
+    clear_program_view();
+    ws_update_title();
+}
+
+static void apply_runtime_settings(const Settings *old)
+{
+    const Settings *s = &g.settings;
+    int conn_changed = old->bridge_port != s->bridge_port || strcmp(old->bridge_host, s->bridge_host) != 0;
+    int launch_changed = old->bridge_autostart != s->bridge_autostart || strcmp(old->ghidra_dir, s->ghidra_dir) != 0 ||
+                         strcmp(old->python_cmd, s->python_cmd) != 0 || strcmp(old->bridge_dir, s->bridge_dir) != 0;
+    if (conn_changed) {
+        bridge_shutdown(&g.bridge);
+        bridge_init(&g.bridge, s->bridge_host, s->bridge_port);
+        probe_cancel(&g.probe_bridge);
+        reset_workspace_state();
+        set_status("Connecting to the Ghidra bridge at %s:%d ...", s->bridge_host, s->bridge_port);
+    } else {
+        set_status("Settings applied.");
+    }
+    if (conn_changed || launch_changed) { /* a bridge we started must be relaunched with the new settings */
+        bp_stop(&g.bp);
+        g.bp.state = BP_IDLE;
+        g.bp_attempted = 0;
+        g.start_ms = nb_now_ms() - 1500u; /* start straight away if nothing is listening */
+    }
+    *llm_config(g.llm) = s->llm;
+    if (g.agent) {
+        agent_set_options(g.agent, s->agent_auto_approve, s->agent_max_steps);
+        agent_set_auto_safe(g.agent, s->agent_auto_safe);
+        agent_set_compaction(g.agent, s->agent_compact);
+    }
+    reasoner_sync();
+    snprintf(g.model, sizeof g.model, "%s", s->llm.model);
+    if (llm_connection_changed(&old->llm, &s->llm) || strcmp(old->llm.model, s->llm.model) != 0)
+        chat_printf("(model server: %s at %s:%d, model %s)\n\n", llm_provider_name(s->llm.provider), s->llm.host,
+                    s->llm.port, s->llm.model);
+    apply_zoom(s->zoom_pct);
+    g.hl_version = 0; /* display options may have changed */
+}
+
+static void sui_apply(int close)
+{
+    SettingsUi *u = &g.sui;
+    Settings old = g.settings;
+    char err[sizeof u->err];
+    u->err[0] = u->note[0] = '\0';
+    if (sui_collect(u, err, sizeof err) < 0) {
+        snprintf(u->err, sizeof u->err, "%s", err);
+        return;
+    }
+    if (llm_busy(g.llm) && llm_connection_changed(&old.llm, &u->d.llm)) {
+        snprintf(u->err, sizeof u->err, "An analysis is running: cancel it before changing the model server.");
+        return;
+    }
+    g.settings = u->d;
+    apply_runtime_settings(&old);
+    if (settings_save(&g.settings, g.settings_file) < 0)
+        snprintf(u->err, sizeof u->err, "Applied, but could not write %s", g.settings_file);
+    else
+        snprintf(u->note, sizeof u->note, "Saved.");
+    if (close) u->open = 0;
+}
+
+static void default_save_name(char *out, size_t n)
+{
+    size_t i;
+    snprintf(out, n, "%s.c", g.cur_name[0] ? g.cur_name : "code");
+    for (i = 0; out[i]; i++)
+        if (!(out[i] == '.' || out[i] == '-' || out[i] == '_' || (out[i] >= '0' && out[i] <= '9') ||
+              (out[i] >= 'a' && out[i] <= 'z') || (out[i] >= 'A' && out[i] <= 'Z')))
+            out[i] = '_';
+}
+
+static void run_extra_action(Action a, int *dialog)
+{
+    char name[128];
+    switch (a) {
+    case ACT_SAVE_CODE:
+        *dialog = 1;
+        default_save_name(name, sizeof name);
+        save_text("code", name, g.shown_code);
+        break;
+    case ACT_SAVE_LOG:
+        *dialog = 1;
+        save_text("analysis log", "jix-analysis.txt", g.chat.text);
+        break;
+    case ACT_SETTINGS: sui_open(); break;
+    case ACT_RESTART_BRIDGE: bridge_restart(); break;
+    case ACT_BRIDGE_LOG: show_bridge_log(); break;
+    case ACT_THINKING: think_toggle(); break;
+    case ACT_NOTES: notes_toggle(); break;
+    case ACT_EXPORT_REPORT: request_report(); break;
+    case ACT_UNDO_LAST: undo_last_edit(); break;
+    case ACT_AI_TOOLS: list_ai_tools(); break;
+    case ACT_SAVE_REPORT:
+        *dialog = 1;
+        if (g.report_text) save_text("report", "jix-report.md", g.report_text);
+        break;
+    case ACT_FIND: bar_open(BAR_FIND); break;
+    case ACT_GOTO: bar_open(BAR_GOTO); break;
+    case ACT_FIND_NEXT:
+    case ACT_FIND_PREV:
+        if (!g.bar.text[0]) {
+            bar_open(BAR_FIND);
+        } else {
+            g.bar.mode = BAR_FIND; /* show the highlights again if the bar was closed */
+            find_step(a == ACT_FIND_NEXT);
+        }
+        break;
+    case ACT_BACK: hist_go(-1); break;
+    case ACT_FORWARD: hist_go(1); break;
+    case ACT_ZOOM_IN:
+    case ACT_ZOOM_OUT:
+    case ACT_ZOOM_RESET:
+        apply_zoom(a == ACT_ZOOM_RESET ? 100 : g.zoom_applied + (a == ACT_ZOOM_IN ? 10 : -10));
+        settings_save(&g.settings, g.settings_file);
+        break;
+    case ACT_RUN_TOOL: run_tool(g.ws.action_arg); break;
+    case ACT_SHORTCUTS:
+        *dialog = 1;
+        MessageBoxA(g_wnd,
+                    "Ctrl+O   Open folder\n"
+                    "Ctrl+S   Save the shown code\n"
+                    "F5       Refresh the file list\n"
+                    "Ctrl+F   Find in code      F3 / Shift+F3  next / previous\n"
+                    "Ctrl+G   Go to line, 0x address or function name\n"
+                    "Alt+Left / Alt+Right   Back / forward through viewed functions\n"
+                    "Ctrl+= / Ctrl+- / Ctrl+0   Zoom in / out / reset (Ctrl+wheel too)\n"
+                    "Ctrl+,   Settings\n"
+                    "Esc      Close the find bar or Settings",
+                    "Jix - keyboard shortcuts", MB_OK | MB_ICONINFORMATION);
+        break;
+    case ACT_ESCAPE:
+        if (g.cm_open) g.cm_open = 0;
+        else if (g.sui.open) g.sui.open = 0;
+        else g.bar.mode = BAR_NONE;
+        break;
+    default: break;
+    }
+}
+
+/* ---- Ghidra bridge supervision -------------------------------------------- */
+
+static void bridge_start_failed(const char *msg)
+{
+    chat_printf("! %s\n\n", msg);
+    set_status("%s", msg);
+}
+
+/* Launches `python -m bridge` for the configured host/port, hidden, logging to bridge.log. */
+static void bridge_autostart_try(void)
+{
+    char ghidra[520], root[520], python[300], cmd[1400], proj[MAX_PATH + 32], log[MAX_PATH + 32], err[300];
+    const Settings *st = &g.settings;
+    g.bp_reported = 0;
+    if (!nb_host_is_loopback(st->bridge_host)) {
+        bridge_start_failed("The bridge host is not local, so Jix will not start a bridge for it.");
+        return;
+    }
+    if (!bp_find_ghidra(st->ghidra_dir, ghidra, sizeof ghidra)) {
+        bridge_start_failed("Ghidra was not found, so the bridge was not started. Set the Ghidra folder in File > Settings "
+                            "(the folder that contains ghidraRun.bat), or start the bridge by hand.");
+        return;
+    }
+    if (!bp_find_bridge_root(g.exe_dir, st->bridge_dir, root, sizeof root)) {
+        bridge_start_failed("Could not find the bridge folder (bridge\\__main__.py) near jix.exe. Set it in File > Settings.");
+        return;
+    }
+    bp_find_python(st->python_cmd, root, python, sizeof python);
+    snprintf(proj, sizeof proj, "%s\\ghidra_projects", g.data_dir);
+    CreateDirectoryA(proj, NULL);
+    snprintf(log, sizeof log, "%s\\bridge.log", g.data_dir);
+    if (bp_build_command(python, st->bridge_host, st->bridge_port, proj, cmd, sizeof cmd) < 0) {
+        bridge_start_failed("The bridge command line is too long; use shorter paths in Settings.");
+        return;
+    }
+    if (bp_start(&g.bp, cmd, root, log, "GHIDRA_INSTALL_DIR", ghidra, err, sizeof err) < 0) {
+        char msg[400];
+        snprintf(msg, sizeof msg, "Could not start the Ghidra bridge (%s): %s", python, err);
+        bridge_start_failed(msg);
+        return;
+    }
+    chat_printf("(starting the Ghidra bridge: Ghidra at %s, Python %s)\n\n", ghidra, python);
+    set_status("Starting the Ghidra bridge (Ghidra needs a few seconds)...");
+}
+
+static void bridge_restart(void)
+{
+    bp_stop(&g.bp);
+    g.bp.state = BP_IDLE;
+    g.bp_attempted = 1;
+    bridge_autostart_try();
+}
+
+static void show_bridge_log(void)
+{
+    char cmd[MAX_PATH * 2];
+    snprintf(cmd, sizeof cmd, "notepad.exe \"%s\\bridge.log\"", g.data_dir);
+    if (launch_command(cmd) < 0) set_status("Could not open %s\\bridge.log", g.data_dir);
+}
+
+/* Called every frame: reports a bridge that died, and starts one when nothing is listening. */
+static int bridge_supervise(void)
+{
+    uint64_t now = nb_now_ms();
+    int changed = 0;
+    if (g.bp.state == BP_RUNNING) bp_poll(&g.bp);
+    if (g.bp.state == BP_EXITED && !g.bp_reported) {
+        g.bp_reported = 1;
+        changed = 1;
+        chat_printf("! %s\n(log: %s\\bridge.log, File > Show Bridge Log; File > Restart Ghidra Bridge to try again)\n\n",
+                    g.bp.err, g.data_dir);
+        set_status("%s", g.bp.err);
+    }
+    if (!g.settings.bridge_autostart || g.bp_attempted || bridge_is_connected(&g.bridge)) return changed;
+    if (now - g.start_ms < 1500u) return changed; /* give an already-running bridge a chance to answer first */
+    g.bp_attempted = 1;
+    bridge_autostart_try();
+    return 1;
+}
+
+/* Reopens the program that was open last time, once its folder is the workspace again. */
+static void maybe_reopen_last(void)
+{
+    if (g.ws.root[0] && !g.ws.program[0] && g.settings.last_program[0] && strcmp(g.ws.state, "loading") != 0 &&
+        strcmp(g.ws.root, g.settings.last_root) == 0)
+        ws_open_program(g.settings.last_program);
+}
+
+static void sui_detect(SettingsUi *u)
+{
+    u->ghidra_ok = bp_find_ghidra(u->d.ghidra_dir, u->ghidra_found, sizeof u->ghidra_found);
+    if (!u->ghidra_ok) u->ghidra_found[0] = '\0';
+    u->bridge_ok = bp_find_bridge_root(g.exe_dir, u->d.bridge_dir, u->bridge_found, sizeof u->bridge_found);
+    if (!u->bridge_ok) u->bridge_found[0] = '\0';
+    bp_find_python(u->d.python_cmd, u->bridge_found, u->python_found, sizeof u->python_found);
+    snprintf(u->detect_key, sizeof u->detect_key, "%s|%s|%s", u->d.ghidra_dir, u->d.python_cmd, u->d.bridge_dir);
+}
+
+static const char *jstr_of(const cJSON *o, const char *key)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    return cJSON_IsString(v) && v->valuestring ? v->valuestring : "";
+}
+
+static double jnum_of(const cJSON *o, const char *key)
+{
+    const cJSON *v = cJSON_GetObjectItemCaseSensitive(o, key);
+    return cJSON_IsNumber(v) ? v->valuedouble : 0;
+}
+
+/* ---- AI agent ------------------------------------------------------------------ */
+
+static void ag_log(void *ud, const char *text)
+{
+    (void)ud;
+    tv_append(&g.chat, text, strlen(text));
+}
+
+#define THINK_MAX (400 * 1024) /* the thinking log keeps about this much; the oldest part goes first */
+
+static void think_show(void)
+{
+    g.think_open = 1;
+    if (g_ctx) {
+        nk_window_show(g_ctx, "think", NK_SHOWN);
+        nk_window_set_focus(g_ctx, "think");
+    }
+}
+
+static void think_toggle(void)
+{
+    if (g.think_open) g.think_open = 0;
+    else think_show();
+}
+
+/* Reasoning text from the main model, the reasoner or the summariser: one header per model turn and source. */
+static void ag_thinking_cb(void *ud, const char *text, int source)
+{
+    static const char *const names[] = {"model", "reasoner", "summary writer"};
+    unsigned turn = agent_turn(g.agent);
+    (void)ud;
+    if (source < 0 || source > 2) source = 0;
+    if (!g.think_started || turn != g.think_turn || source != g.think_src) {
+        tv_appendf(&g.think, "%s--- turn %u (%s) ---\n", g.think.len ? "\n" : "", turn, names[source]);
+        g.think_turn = turn;
+        g.think_src = source;
+        g.think_started = 1;
+    }
+    tv_append(&g.think, text, strlen(text));
+    if (g.think.len > THINK_MAX) { /* drop the oldest half, at a line start */
+        size_t cut = g.think.len / 2;
+        const char *nl = strchr(g.think.text + cut, '\n');
+        if (nl) cut = (size_t)(nl - g.think.text) + 1;
+        memmove(g.think.text, g.think.text + cut, g.think.len - cut + 1);
+        g.think.len -= cut;
+        g.think.version++;
+    }
+    if (!g.think_auto_opened) { /* the first time a model reasons, show where it goes */
+        g.think_auto_opened = 1;
+        think_show();
+    }
+}
+
+/* Keeps the agent's reasoner in step with the settings: a second model on the same server, or none. */
+static void reasoner_sync(void)
+{
+    LlmConfig cfg = g.settings.llm;
+    if (!g.agent || !g.rllm) return;
+    if (!g.settings.reasoner_model[0]) {
+        agent_set_reasoner(g.agent, NULL);
+        return;
+    }
+    snprintf(cfg.model, sizeof cfg.model, "%s", g.settings.reasoner_model);
+    cfg.think = -1; /* let the server decide: this model is meant to think */
+    if (!llm_busy(g.rllm)) *llm_config(g.rllm) = cfg;
+    agent_set_reasoner(g.agent, g.rllm);
+}
+
+/* Tag = "<model turn>:<call id>": a reply from an earlier turn (cancelled run) is recognised and dropped. */
+static int ag_exec(void *ud, const char *id, const char *method, cJSON *params)
+{
+    char tag[96];
+    (void)ud;
+    snprintf(tag, sizeof tag, "%u:%s", agent_turn(g.agent), id);
+    return bridge_request(&g.bridge, BR_REQ_AGENT, method, params, tag) < 0 ? -1 : 0;
+}
+
+static void ag_approve_cb(void *ud, const char *id, const char *summary)
+{
+    (void)ud;
+    snprintf(g.ag_id, sizeof g.ag_id, "%s", id);
+    snprintf(g.ag_summary, sizeof g.ag_summary, "%s", summary);
+    g.ag_awaiting = 1;
+    set_status("The AI wants to %s - approve or deny it in the chat pane.", summary);
+}
+
+static void request_decompile_current(void)
+{
+    cJSON *p;
+    if (!g.cur_addr[0] || !g.orig_code) return;
+    p = cJSON_CreateObject();
+    cJSON_AddStringToObject(p, "address", g.cur_addr);
+    if (bridge_request(&g.bridge, BR_REQ_DECOMPILE, "decompile", p, g.cur_addr) >= 0) g.decompiling = 1;
+}
+
+/* An AI edit went through in Ghidra: bring the names and the code on screen up to date. */
+/* The function at `addr` is now called `name`: update the list and the heading. */
+static void apply_rename_locally(const char *addr, const char *name)
+{
+    int i;
+    for (i = 0; i < g.nfuncs && *addr; i++)
+        if (strcmp(g.funcs[i].addr, addr) == 0) {
+            snprintf(g.funcs[i].name, sizeof g.funcs[i].name, "%s", name);
+            g.funcs_version++;
+        }
+    if (*addr && strcmp(g.cur_addr, addr) == 0) snprintf(g.cur_name, sizeof g.cur_name, "%s", name);
+}
+
+static void ag_changed_cb(void *ud, const AgentTool *t, const cJSON *args, const cJSON *result)
+{
+    (void)ud;
+    (void)args;
+    if (!strcmp(t->name, "rename_function")) apply_rename_locally(jstr_of(result, "address"), jstr_of(result, "new_name"));
+    g.nw_stale = 1; /* a new entry in the edit history */
+    request_decompile_current(); /* the bridge dropped its caches; the shown function may have changed */
+}
+
+static void ag_finished_cb(void *ud, const char *reason)
+{
+    (void)ud;
+    g.ag_awaiting = 0;
+    g.nw_stale = 1; /* the AI may have saved notes */
+    /* forget a session-only "allow all" */
+    agent_set_options(g.agent, g.settings.agent_auto_approve, g.settings.agent_max_steps);
+    set_status("Agent: %s.", reason);
+}
+
+/* Starts an agent run. `shown` is what the chat pane prints; `text` is what the model gets. 0 on success. */
+static int ag_begin(const char *shown, const char *text)
+{
+    LlmConfig *cfg = llm_config(g.llm);
+    char ctx[600];
+    if (!g.ws.program[0] || strcmp(g.ws.state, "ready") != 0) {
+        set_status("Open a program first: the agent works on the open program.");
+        return -1;
+    }
+    if (agent_state(g.agent) != AG_IDLE || llm_busy(g.llm)) {
+        set_status("The AI is busy: wait for it to finish or press Cancel.");
+        return -1;
+    }
+    snprintf(cfg->model, sizeof cfg->model, "%s", g.model);
+    if (strcmp(g.settings.llm.model, g.model) != 0) {
+        snprintf(g.settings.llm.model, sizeof g.settings.llm.model, "%s", g.model);
+        settings_save(&g.settings, g.settings_file);
+    }
+    if (g.cur_addr[0]) snprintf(ctx, sizeof ctx, "open program %s; the user has %s (%s) selected in the code view", g.ws.program, g.cur_name, g.cur_addr);
+    else snprintf(ctx, sizeof ctx, "open program %s; no function is selected", g.ws.program);
+    agent_set_context(g.agent, ctx);
+    agent_set_options(g.agent, g.settings.agent_auto_approve, g.settings.agent_max_steps);
+    chat_printf(">> you (agent): %s\n", shown);
+    if (agent_send(g.agent, text) == 0) {
+        set_status("Agent: working...");
+        return 0;
+    }
+    set_status("Agent: could not start (%s).", llm_last_error(g.llm)[0] ? llm_last_error(g.llm) : "busy");
+    return -1;
+}
+
+static void ag_start_message(void)
+{
+    if (!g.prompt[0]) return;
+    if (ag_begin(g.prompt, g.prompt) == 0) g.prompt[0] = '\0';
+}
+
+/* ---- notes, edit history and context-menu actions --------------------------------------- */
+
+/* Tools > AI agent tools: what the model can call, in the chat pane. */
+static void list_ai_tools(void)
+{
+    size_t i;
+    char line[420];
+    chat_printf("\n== AI agent tools (the model can call only these) ==\n");
+    for (i = 0; i < agent_tool_count(); i++) {
+        const AgentTool *t = agent_tool_at(i);
+        const char *dot = t->description;
+        int n;
+        while ((dot = strchr(dot, '.')) != NULL && !(dot[1] == ' ' && dot[2] >= 'A' && dot[2] <= 'Z')) dot++; /* end of sentence, not "e.g." */
+        n = dot ? (int)(dot - t->description) : (int)strlen(t->description);
+        snprintf(line, sizeof line, "%-18s %.*s%s\n", t->name, n > 150 ? 150 : n, t->description,
+                 !t->writes ? "" : (!strcmp(t->name, "rename_variable") ? "  [asks you first]" : "  [applied at once if safe, else asks you]"));
+        tv_append(&g.chat, line, strlen(line));
+    }
+    chat_printf("%-18s %s\n", "consult_reasoner", g.settings.reasoner_model[0] ? "ask the second (reasoning) model  [on]" : "ask the second model  [off: set Settings > Reasoner]");
+    chat_printf("Agent mode must be ticked to use them; Settings > AI agent controls approvals.\n\n");
+}
+
+static void nw_clear(void)
+{
+    cJSON_Delete(g.nw_notes);
+    cJSON_Delete(g.nw_journal);
+    g.nw_notes = g.nw_journal = NULL;
+    g.nw_stale = 1;
+    g.nw_msg[0] = '\0';
+}
+
+static void nw_request(void)
+{
+    cJSON *p;
+    if (!bridge_is_connected(&g.bridge) || !g.ws.program[0] || strcmp(g.ws.state, "ready") != 0) return;
+    p = cJSON_CreateObject();
+    cJSON_AddNumberToObject(p, "limit", 100);
+    if (g.nw_filter[0]) cJSON_AddStringToObject(p, "filter", g.nw_filter);
+    bridge_request(&g.bridge, BR_REQ_NOTES, "notes_list", p, "");
+    p = cJSON_CreateObject();
+    cJSON_AddNumberToObject(p, "limit", 100);
+    bridge_request(&g.bridge, BR_REQ_JOURNAL, "journal_list", p, "");
+    g.nw_stale = 0;
+}
+
+static void notes_toggle(void)
+{
+    if (g.nw_open) {
+        g.nw_open = 0;
+        return;
+    }
+    g.nw_open = 1;
+    g.nw_stale = 1;
+    if (g_ctx) {
+        nk_window_show(g_ctx, "notes", NK_SHOWN);
+        nk_window_set_focus(g_ctx, "notes");
+    }
+}
+
+static void request_report(void)
+{
+    if (!bridge_is_connected(&g.bridge) || !g.ws.program[0] || strcmp(g.ws.state, "ready") != 0) {
+        set_status("Open a program first.");
+        return;
+    }
+    if (bridge_request(&g.bridge, BR_REQ_REPORT, "report", NULL, "") >= 0) set_status("Building the report...");
+}
+
+static void request_undo(int id)
+{
+    cJSON *p = cJSON_CreateObject();
+    cJSON_AddNumberToObject(p, "id", id);
+    if (bridge_request(&g.bridge, BR_REQ_UNDO, "journal_undo", p, "") < 0) set_status("Not connected to the Ghidra bridge.");
+}
+
+static void undo_last_edit(void)
+{
+    cJSON *p;
+    if (!bridge_is_connected(&g.bridge)) return;
+    p = cJSON_CreateObject();
+    cJSON_AddNumberToObject(p, "limit", 100);
+    bridge_request(&g.bridge, BR_REQ_JOURNAL, "journal_list", p, "undo-last"); /* then undoes the newest live entry */
+}
+
+enum { CTX_NONE, CTX_OPEN, CTX_EXPLAIN, CTX_NAME, CTX_CALLERS, CTX_CALLEES, CTX_COPY };
+
+/* A context-menu choice on function `idx`: the app gathers the facts itself; the model only explains or names. */
+static void ctx_process(void)
+{
+    int act = g.ctx_act, idx = g.ctx_idx;
+    char tag[96];
+    cJSON *p;
+    if (!act) return;
+    g.ctx_act = CTX_NONE;
+    if (idx < 0 || idx >= g.nfuncs) return;
+    if (act == CTX_OPEN) {
+        select_function(idx);
+        return;
+    }
+    if (act == CTX_COPY) {
+        copy_to_clipboard(g.funcs[idx].addr);
+        set_status("Copied %s.", g.funcs[idx].addr);
+        return;
+    }
+    if ((act == CTX_EXPLAIN || act == CTX_NAME) && (agent_state(g.agent) != AG_IDLE || llm_busy(g.llm))) {
+        set_status("The AI is busy: wait for it to finish or press Cancel.");
+        return;
+    }
+    p = cJSON_CreateObject();
+    cJSON_AddStringToObject(p, "function", g.funcs[idx].addr);
+    if (act == CTX_EXPLAIN || act == CTX_NAME) {
+        cJSON_AddNumberToObject(p, "max_lines", 120);
+        snprintf(tag, sizeof tag, "%s:%s", act == CTX_EXPLAIN ? "explain" : "name", g.funcs[idx].addr);
+        if (bridge_request(&g.bridge, BR_REQ_ACTION, "analyze_function", p, tag) >= 0) set_status("Gathering facts about %s...", g.funcs[idx].name);
+    } else {
+        cJSON_AddStringToObject(p, "direction", act == CTX_CALLERS ? "callers" : "callees");
+        cJSON_AddNumberToObject(p, "limit", 100);
+        snprintf(tag, sizeof tag, "%s:%s", act == CTX_CALLERS ? "callers" : "callees", g.funcs[idx].addr);
+        bridge_request(&g.bridge, BR_REQ_ACTION, "function_refs", p, tag);
+    }
+}
+
+/* The facts for a context-menu action arrived. */
+static void on_action_result(const char *tag, const cJSON *result)
+{
+    const char *colon = strchr(tag, ':');
+    char what[16], shown[160];
+    const AgentTool *tool;
+    char *evidence, *text;
+    size_t n;
+    if (!colon || (size_t)(colon - tag) >= sizeof what) return;
+    snprintf(what, sizeof what, "%.*s", (int)(colon - tag), tag);
+    if (!strcmp(what, "callers") || !strcmp(what, "callees")) {
+        tool = agent_tool_find(!strcmp(what, "callers") ? "get_callers" : "get_callees");
+        evidence = agent_format(tool, result);
+        if (evidence) {
+            tv_append(&g.chat, "\n", 1);
+            tv_append(&g.chat, evidence, strlen(evidence));
+            tv_append(&g.chat, "\n", 1);
+            free(evidence);
+        }
+        return;
+    }
+    evidence = agent_format(agent_tool_find("analyze_function"), result);
+    if (!evidence) return;
+    n = strlen(evidence) + 700;
+    text = (char *)malloc(n);
+    if (!text) {
+        free(evidence);
+        return;
+    }
+    if (!strcmp(what, "explain")) {
+        snprintf(shown, sizeof shown, "explain %s (%s)", jstr_of(result, "name"), colon + 1);
+        snprintf(text, n,
+                 "Explain what the function %s at %s does, in a short paragraph for a reverse engineer. The app already "
+                 "gathered the facts below; call more tools only if they are not enough. Then save a one-line summary with "
+                 "save_note.\n\n[Facts gathered by the app]\n%s",
+                 jstr_of(result, "name"), colon + 1, evidence);
+    } else {
+        snprintf(shown, sizeof shown, "suggest a name for %s (%s)", jstr_of(result, "name"), colon + 1);
+        snprintf(text, n,
+                 "Suggest a clear snake_case name for the function %s at %s, using the facts below. If you are confident, "
+                 "rename it with rename_function (it is applied at once while it still has a generated name), add a "
+                 "plate comment saying what it does, and save a one-line summary with save_note.\n\n[Facts gathered by "
+                 "the app]\n%s",
+                 jstr_of(result, "name"), colon + 1, evidence);
+    }
+    g.settings.agent_mode = 1; /* the chat pane's Send button now talks to the agent */
+    ag_begin(shown, text);
+    free(text);
+    free(evidence);
+}
+
+/* Button presses only record the answer; it is applied between frames. */
+static void ag_process_answer(void)
+{
+    int m = g.ag_answer;
+    if (!m) return;
+    g.ag_answer = 0;
+    if (!g.ag_awaiting) return;
+    g.ag_awaiting = 0;
+    if (m == 3) agent_set_options(g.agent, 1, g.settings.agent_max_steps); /* allow all for the rest of this run */
+    agent_approve(g.agent, g.ag_id, m != 2);
+}
+
+/* ---- LLM runs ----------------------------------------------------------- */
+
+static void acc_reset(void)
+{
+    g.acc_len = 0;
+    if (g.assistant_acc) g.assistant_acc[0] = '\0';
+}
+
+static void acc_add(const char *s)
+{
+    size_t n = strlen(s);
+    if (g.acc_len + n + 1 > g.acc_cap) {
+        size_t nc = g.acc_cap ? g.acc_cap : 1024;
+        char *p;
+        while (nc < g.acc_len + n + 1) nc *= 2;
+        p = (char *)realloc(g.assistant_acc, nc);
+        if (!p) return;
+        g.assistant_acc = p;
+        g.acc_cap = nc;
+    }
+    memcpy(g.assistant_acc + g.acc_len, s, n + 1);
+    g.acc_len += n;
+}
+
+static void history_push(const char *role, const char *content)
+{
+    cJSON *m = cJSON_CreateObject();
+    cJSON_AddStringToObject(m, "role", role);
+    cJSON_AddStringToObject(m, "content", content);
+    cJSON_AddItemToArray(g.history, m);
+    while (cJSON_GetArraySize(g.history) > HISTORY_MAX) cJSON_DeleteItemFromArray(g.history, 0);
+}
+
+/* tool != NULL: structured MCP tool run. tool == NULL: free-form question in g.prompt. */
+static void start_run(const McpTool *tool)
+{
+    LlmConfig *cfg = llm_config(g.llm);
+    cJSON *msgs;
+    int truncated = 0;
+    if (!g.orig_code) {
+        set_status("Select a function and wait for it to decompile first.");
+        return;
+    }
+    if (llm_busy(g.llm)) return;
+    snprintf(cfg->model, sizeof cfg->model, "%s", g.model);
+    if (strcmp(g.settings.llm.model, g.model) != 0) {
+        snprintf(g.settings.llm.model, sizeof g.settings.llm.model, "%s", g.model);
+        settings_save(&g.settings, g.settings_file);
+    }
+    msgs = mcp_build_messages(tool, g.cur_name, g.cur_addr, g.orig_code, (size_t)cfg->num_ctx * 2, &truncated);
+    if (!msgs) {
+        set_status("Out of memory building the prompt.");
+        return;
+    }
+    if (!tool) {
+        cJSON *h;
+        if (!g.prompt[0]) {
+            cJSON_Delete(msgs);
+            return;
+        }
+        cJSON_ArrayForEach(h, g.history) cJSON_AddItemToArray(msgs, cJSON_Duplicate(h, 1));
+        {
+            cJSON *m = cJSON_CreateObject();
+            cJSON_AddStringToObject(m, "role", "user");
+            cJSON_AddStringToObject(m, "content", g.prompt);
+            cJSON_AddItemToArray(msgs, m);
+        }
+    }
+    if (llm_start(g.llm, msgs, tool) < 0) {
+        chat_printf("! %s\n\n", llm_last_error(g.llm));
+        set_status("LLM: %s", llm_last_error(g.llm));
+        return;
+    }
+    g.run_tool = tool;
+    g.run_active = 1;
+    g.reasoning = 0;
+    snprintf(g.run_addr, sizeof g.run_addr, "%s", g.cur_addr);
+    snprintf(g.run_name, sizeof g.run_name, "%s", g.cur_name);
+    acc_reset();
+    if (tool) {
+        chat_printf(">> %s on %s\n", tool->name, g.cur_name);
+    } else {
+        chat_printf(">> you: %s\n", g.prompt);
+        history_push("user", g.prompt);
+        g.prompt[0] = '\0';
+    }
+    if (truncated) chat_printf("(listing truncated to fit the %d-token context)\n", cfg->num_ctx);
+    set_status("LLM: waiting for %s (first request may load the model)...", cfg->model);
+}
+
+static void trace_call(const char *tool, const cJSON *args)
+{
+    char *line;
+    if (!g.trace) return;
+    line = mcp_tools_call_request(++g.trace_id, tool, cJSON_Duplicate(args, 1));
+    if (line) {
+        fputs(line, g.trace);
+        fflush(g.trace);
+        free(line);
+    }
+}
+
+static void on_tool_call(const LlmEvent *ev)
+{
+    char err[160];
+    if (!g.run_tool || strcmp(ev->tool_name, g.run_tool->name) != 0) {
+        chat_printf("! model called unexpected tool '%s'\n", ev->tool_name);
+        return;
+    }
+    trace_call(ev->tool_name, ev->args);
+    if (strcmp(ev->tool_name, TOOL_REFACTOR) == 0) {
+        RefactorResult r;
+        int i;
+        if (analysis_parse_refactor(ev->args, &r, err, sizeof err) < 0) {
+            chat_printf("! unusable result: %s\n", err);
+            return;
+        }
+        analysis_free_refactor(&g.refactor);
+        g.refactor = r;
+        g.has_refactor = 1;
+        snprintf(g.refactor_addr, sizeof g.refactor_addr, "%s", g.run_addr);
+        if (ev->from_fallback) chat_printf("(model answered in plain text; result recovered)\n");
+        chat_printf("\nSummary: %s\n", r.summary[0] ? r.summary : "(none)");
+        for (i = 0; i < r.n_renames; i++)
+            chat_printf("  %s -> %s%s%s\n", r.renames[i].old_name, r.renames[i].new_name,
+                        r.renames[i].reason[0] ? "  : " : "", r.renames[i].reason);
+        chat_printf("Refactored code ready: use [Inject refactored code].\n");
+    } else {
+        OverflowResult r;
+        int i;
+        if (analysis_parse_overflow(ev->args, &r, err, sizeof err) < 0) {
+            chat_printf("! unusable result: %s\n", err);
+            return;
+        }
+        analysis_free_overflow(&g.overflow);
+        g.overflow = r;
+        g.has_overflow = 1;
+        snprintf(g.overflow_addr, sizeof g.overflow_addr, "%s", g.run_addr);
+        if (ev->from_fallback) chat_printf("(model answered in plain text; result recovered)\n");
+        chat_printf("\n%d finding(s). %s\n", r.n, r.summary);
+        for (i = 0; i < r.n; i++) {
+            chat_printf("[%s] line %d - %s: %s\n", severity_name(r.items[i].severity), r.items[i].line,
+                        r.items[i].type, r.items[i].description);
+            if (r.items[i].suggestion[0]) chat_printf("    fix: %s\n", r.items[i].suggestion);
+        }
+        if (r.n) chat_printf("Use [Inject annotations] to insert them as comments.\n");
+    }
+}
+
+static void on_llm_event(LlmEvent *ev)
+{
+    if (g.agent && agent_owns_llm(g.agent)) { /* the agent owns this run */
+        agent_on_llm_event(g.agent, ev);
+        return;
+    }
+    switch (ev->type) {
+    case LLM_EV_THINKING:
+        if (!g.reasoning) set_status("LLM: reasoning...");
+        g.reasoning = 1;
+        break;
+    case LLM_EV_TOKEN:
+        if (g.reasoning || g.status[0] == 'L') set_status("LLM: streaming...");
+        g.reasoning = 0;
+        tv_append(&g.chat, ev->text, strlen(ev->text));
+        if (!g.run_tool) acc_add(ev->text);
+        break;
+    case LLM_EV_TOOL_CALL:
+        on_tool_call(ev);
+        break;
+    case LLM_EV_DONE:
+        if (!g.run_tool && g.acc_len) history_push("assistant", g.assistant_acc);
+        chat_printf("\n\n");
+        g.run_active = 0;
+        set_status("LLM: done.");
+        break;
+    case LLM_EV_ERROR:
+        chat_printf("\n! %s\n\n", ev->text);
+        g.run_active = 0;
+        set_status("LLM: %s", ev->text);
+        break;
+    }
+}
+
+/* ---- bridge events ------------------------------------------------------ */
+
+static void on_bridge_event(BrEvent *ev)
+{
+    switch (ev->type) {
+    case BR_EV_CONNECTED:
+        set_status("Bridge connected.");
+        g.ws.pending_open[0] = '\0';
+        ws_request_status("sync");
+        break;
+    case BR_EV_DISCONNECTED:
+        if (g.agent && agent_state(g.agent) == AG_TOOLS && agent_waiting_call(g.agent)[0]) /* its request is lost */
+            agent_bridge_error(g.agent, agent_waiting_call(g.agent), "the Ghidra bridge disconnected");
+        g.decompiling = 0;
+        g.ws.polling = g.ws.poll_inflight = 0;
+        set_status("Bridge disconnected: %s (retrying)", ev->msg);
+        break;
+    case BR_EV_RESPONSE:
+        if (ev->kind == BR_REQ_AGENT) {
+            char *colon;
+            unsigned serial = (unsigned)strtoul(ev->tag, &colon, 10);
+            if (g.agent && *colon == ':' && serial == agent_turn(g.agent)) { /* else: from a cancelled turn */
+                if (ev->resp.is_error) agent_bridge_error(g.agent, colon + 1, ev->resp.message);
+                else agent_bridge_result(g.agent, colon + 1, ev->resp.result);
+            }
+            break;
+        }
+        if (ev->kind == BR_REQ_NOTES || ev->kind == BR_REQ_JOURNAL) {
+            if (ev->resp.is_error) {
+                snprintf(g.nw_msg, sizeof g.nw_msg, "%s", ev->resp.message);
+                break;
+            }
+            if (ev->kind == BR_REQ_NOTES) {
+                cJSON_Delete(g.nw_notes);
+                g.nw_notes = cJSON_Duplicate(ev->resp.result, 1);
+            } else {
+                const cJSON *e;
+                cJSON_Delete(g.nw_journal);
+                g.nw_journal = cJSON_Duplicate(ev->resp.result, 1);
+                if (!strcmp(ev->tag, "undo-last")) {
+                    int found = 0;
+                    cJSON_ArrayForEach(e, cJSON_GetObjectItemCaseSensitive(ev->resp.result, "entries"))
+                    {
+                        if (!cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(e, "undone"))) {
+                            request_undo((int)cJSON_GetObjectItemCaseSensitive(e, "id")->valuedouble);
+                            found = 1;
+                            break;
+                        }
+                    }
+                    if (!found) set_status("Nothing to undo.");
+                }
+            }
+            break;
+        }
+        if (ev->kind == BR_REQ_UNDO) {
+            if (ev->resp.is_error) {
+                snprintf(g.nw_msg, sizeof g.nw_msg, "Could not undo: %s", ev->resp.message);
+                set_status("Could not undo: %s", ev->resp.message);
+            } else {
+                const char *kind = jstr_of(ev->resp.result, "kind");
+                if (!strcmp(kind, "rename_function")) apply_rename_locally(jstr_of(ev->resp.result, "address"), jstr_of(ev->resp.result, "restored"));
+                request_decompile_current();
+                snprintf(g.nw_msg, sizeof g.nw_msg, "Undone.");
+                set_status("Edit undone.");
+                g.nw_stale = 1;
+            }
+            break;
+        }
+        if (ev->kind == BR_REQ_NOTE_DEL) {
+            g.nw_stale = 1;
+            break;
+        }
+        if (ev->kind == BR_REQ_REPORT) {
+            if (ev->resp.is_error) {
+                set_status("Report failed: %s", ev->resp.message);
+            } else {
+                const char *md = jstr_of(ev->resp.result, "markdown");
+                free(g.report_text);
+                g.report_text = dup_str(md);
+                if (g.report_text) g.ws.action = ACT_SAVE_REPORT;
+            }
+            break;
+        }
+        if (ev->kind == BR_REQ_ACTION) {
+            if (ev->resp.is_error) set_status("%s", ev->resp.message);
+            else on_action_result(ev->tag, ev->resp.result);
+            break;
+        }
+        if (ev->kind == BR_REQ_WS_STATUS) {
+            if (!strcmp(ev->tag, "poll")) g.ws.poll_inflight = 0;
+            if (ev->resp.is_error) {
+                set_status("Workspace status failed: %s", ev->resp.message);
+            } else {
+                ws_apply_status(ev->resp.result);
+                if (!strcmp(ev->tag, "sync") && !g.ws.root[0]) { /* fresh bridge: reopen where we left off */
+                    const char *folder = g.ws.start_folder[0] ? g.ws.start_folder
+                                         : g.ws.recent.n ? g.ws.recent.paths[0] : "";
+                    if (*folder) ws_open_folder(folder);
+                    else set_status("Bridge connected. Open a folder with File > Open Folder (Ctrl+O).");
+                } else if (!strcmp(ev->tag, "sync") && !g.ws.program[0] && g.ws.root[0]) {
+                    set_status("Workspace: %s", g.ws.root);
+                    maybe_reopen_last();
+                }
+            }
+        } else if (ev->kind == BR_REQ_WS_OPEN) {
+            if (ev->resp.is_error) {
+                g.ws.pending_open[0] = '\0';
+                set_status("Open folder failed: %s", ev->resp.message);
+                if (ev->resp.code == -32001) { /* folder is gone: drop it from the recent list */
+                    recent_remove(&g.ws.recent, g.ws.opening);
+                    recent_save(&g.ws.recent, g.ws.recent_file);
+                }
+            } else {
+                ws_apply_status(ev->resp.result);
+                if (g.ws.pending_open[0]) {
+                    ws_open_program(g.ws.pending_open);
+                    g.ws.pending_open[0] = '\0';
+                } else {
+                    set_status("Workspace: %s", g.ws.root);
+                    maybe_reopen_last();
+                }
+            }
+        } else if (ev->kind == BR_REQ_WS_PROGRAM) {
+            if (ev->resp.is_error) set_status("%s", ev->resp.message);
+            else ws_apply_status(ev->resp.result);
+        } else if (ev->kind == BR_REQ_WS_LIST) {
+            if (ev->resp.is_error) {
+                set_status("File list failed: %s", ev->resp.message);
+            } else {
+                const cJSON *files = cJSON_GetObjectItemCaseSensitive(ev->resp.result, "files");
+                const cJSON *trunc = cJSON_GetObjectItemCaseSensitive(ev->resp.result, "truncated");
+                const cJSON *f;
+                ws_files_reset();
+                cJSON_ArrayForEach(f, files)
+                {
+                    const cJSON *p = cJSON_GetObjectItemCaseSensitive(f, "path");
+                    const cJSON *sz = cJSON_GetObjectItemCaseSensitive(f, "size");
+                    if (cJSON_IsString(p) && p->valuestring)
+                        ws_files_add(p->valuestring, cJSON_IsNumber(sz) && sz->valuedouble > 0 ? (unsigned long long)sz->valuedouble : 0);
+                }
+                g.ws.truncated = cJSON_IsTrue(trunc);
+            }
+        } else if (ev->kind == BR_REQ_INFO && !ev->resp.is_error) {
+            const cJSON *n = cJSON_GetObjectItemCaseSensitive(ev->resp.result, "name");
+            if (cJSON_IsString(n)) snprintf(g.program, sizeof g.program, "%s", n->valuestring);
+        } else if (ev->kind == BR_REQ_LIST) {
+            char tag[16];
+            list_tag(tag, sizeof tag);
+            if (strcmp(ev->tag, tag) != 0) break; /* page of a program we have since left */
+            if (ev->resp.is_error) {
+                set_status("Symbol list failed: %s", ev->resp.message);
+            } else {
+                const cJSON *fns = cJSON_GetObjectItemCaseSensitive(ev->resp.result, "functions");
+                const cJSON *total = cJSON_GetObjectItemCaseSensitive(ev->resp.result, "total");
+                const cJSON *f;
+                int got = 0;
+                cJSON_ArrayForEach(f, fns)
+                {
+                    const cJSON *nm = cJSON_GetObjectItemCaseSensitive(f, "name");
+                    const cJSON *ad = cJSON_GetObjectItemCaseSensitive(f, "address");
+                    const cJSON *sz = cJSON_GetObjectItemCaseSensitive(f, "size");
+                    if (cJSON_IsString(nm) && cJSON_IsString(ad))
+                        funcs_add(nm->valuestring, ad->valuestring,
+                                  cJSON_IsNumber(sz) && sz->valuedouble > 0 ? (unsigned)sz->valuedouble : 0);
+                    got++;
+                }
+                g.funcs_total = cJSON_IsNumber(total) ? total->valueint : g.nfuncs;
+                g.funcs_version++;
+                if (got > 0 && g.nfuncs < g.funcs_total)
+                    request_list_page(g.nfuncs);
+                else
+                    set_status("Loaded %d functions from %s.", g.nfuncs, g.program[0] ? g.program : "program");
+            }
+        } else if (ev->kind == BR_REQ_DECOMPILE) {
+            if (strcmp(ev->tag, g.cur_addr) != 0) break; /* stale: user already moved on */
+            g.decompiling = 0;
+            if (ev->resp.is_error) {
+                char buf[320];
+                snprintf(buf, sizeof buf, "Decompilation failed:\n%s", ev->resp.message);
+                show_code(buf, VIEW_ORIGINAL);
+            } else {
+                const cJSON *code = cJSON_GetObjectItemCaseSensitive(ev->resp.result, "code");
+                if (cJSON_IsString(code) && code->valuestring) {
+                    free(g.orig_code);
+                    g.orig_code = analysis_normalize_text(code->valuestring);
+                    if (g.orig_code) show_code(g.orig_code, VIEW_ORIGINAL);
+                }
+            }
+        }
+        break;
+    }
+}
+
+static int pump_network(void)
+{
+    BrEvent be;
+    LlmEvent le;
+    int n = 0;
+    while (n < 32 && bridge_poll(&g.bridge, &be)) {
+        on_bridge_event(&be);
+        bridge_event_free(&be);
+        n++;
+    }
+    while (n < 256 && llm_poll(g.llm, &le)) {
+        on_llm_event(&le);
+        llm_event_free(&le);
+        n++;
+    }
+    while (g.rllm && n < 384 && llm_poll(g.rllm, &le)) {
+        if (g.agent) agent_on_reasoner_event(g.agent, &le);
+        llm_event_free(&le);
+        n++;
+    }
+    if (probe_poll(&g.probe_bridge)) n++;
+    if (probe_poll(&g.probe_model)) n++;
+    if (g.run_active && !llm_busy(g.llm)) g.run_active = 0;
+    return n;
+}
+
+/* ---- drawing ------------------------------------------------------------ */
+
+static struct nk_color line_color(const char *s, int n)
+{
+    int i = 0;
+    while (i < n && s[i] == ' ') i++;
+    if (n - i >= 5 && s[i] == '/' && s[i + 1] == '*' && s[i + 3] == '[') {
+        if (s[i + 4] == 'C') return nk_rgb(255, 95, 95);
+        if (s[i + 4] == 'H') return nk_rgb(255, 160, 70);
+        if (s[i + 4] == 'M') return nk_rgb(235, 205, 90);
+        if (s[i + 4] == 'L') return nk_rgb(130, 205, 130);
+    }
+    if (n - i >= 2 && ((s[i] == '/' && (s[i + 1] == '/' || s[i + 1] == '*')) || s[i] == '*'))
+        return nk_rgb(110, 160, 90);
+    if (n - i >= 2 && s[i] == '>' && s[i + 1] == '>') return nk_rgb(120, 180, 255);
+    if (n - i >= 2 && s[i] == '<' && s[i + 1] == '<') return nk_rgb(140, 175, 140); /* a tool's answer (agent) */
+    if (n - i >= 1 && s[i] == '!') return nk_rgb(255, 110, 110);
+    return nk_rgb(220, 220, 220);
+}
+
+static int code_row_height(const struct nk_context *ctx)
+{
+    return (int)ctx->style.font->height + 2;
+}
+
+static void draw_lines(struct nk_context *ctx, TextView *tv, const char *id, float height, float width)
+{
+    static const char sample[] = "0123456789abcdefghijklmnopqrstuvwxyz ";
+    struct nk_list_view v;
+    const struct nk_user_font *font = ctx->style.font;
+    float cw = font->width(font->userdata, font->height, sample, (int)sizeof sample - 1) /
+               (float)(sizeof sample - 1);
+    int cols = cw > 1.0f ? (int)((width - 30.0f) / cw) : 80;
+    int row_h = code_row_height(ctx);
+    float old_sp = ctx->style.window.spacing.y;
+    tv_layout(tv, cols);
+    nk_layout_row_dynamic(ctx, height > 40 ? height : 40, 1);
+    ctx->style.window.spacing.y = 0; /* dense rows for code/log text */
+    if (nk_list_view_begin(ctx, &v, id, NK_WINDOW_BORDER, row_h, tv->nlines)) {
+        int i;
+        nk_layout_row_dynamic(ctx, (float)row_h, 1);
+        for (i = v.begin; i < v.end && i < tv->nlines; i++) {
+            int head = i; /* wrapped continuation rows take the colour of the row they continue */
+            const char *s = tv->text + tv->start[i], *hs;
+            while (head > 0 && tv->cont[head]) head--;
+            hs = tv->text + tv->start[head];
+            nk_text_colored(ctx, s, (int)tv->length[i], NK_TEXT_LEFT, line_color(hs, (int)tv->length[head]));
+        }
+        nk_list_view_end(&v);
+    }
+    ctx->style.window.spacing.y = old_sp;
+}
+
+#define TAB_ROW_H(row_h, sp) ((float)(row_h) + 4 + (sp)) /* the Files/Functions switch above each list */
+
+static void pane_functions(struct nk_context *ctx, int row_h);
+
+static void shorten_left(const char *s, char *buf, size_t n, size_t keep)
+{
+    size_t len = strlen(s);
+    if (len <= keep) snprintf(buf, n, "%s", s);
+    else snprintf(buf, n, "...%s", s + len - (keep - 3));
+}
+
+static void pane_files(struct nk_context *ctx, int row_h)
+{
+    struct nk_rect r = nk_window_get_content_region(ctx);
+    struct nk_list_view v;
+    char title[WS_PATH_MAX + 64], base[WS_PATH_MAX];
+    float sp = ctx->style.window.spacing.y;
+    int loading = strcmp(g.ws.state, "loading") == 0;
+
+    if (!g.ws.root[0]) {
+        int i;
+        nk_layout_row_dynamic(ctx, (float)row_h, 1);
+        nk_label(ctx, "No folder open.", NK_TEXT_LEFT);
+        nk_label(ctx, "Open a folder of binaries to browse", NK_TEXT_LEFT);
+        nk_label(ctx, "them and switch between programs.", NK_TEXT_LEFT);
+        nk_layout_row_dynamic(ctx, (float)row_h + 6, 1);
+        if (nk_button_label(ctx, "Open Folder...  (Ctrl+O)")) g.ws.action = ACT_OPEN_FOLDER;
+        if (nk_button_label(ctx, "Open File...")) g.ws.action = ACT_OPEN_FILE;
+        if (g.ws.recent.n) {
+            nk_layout_row_dynamic(ctx, (float)row_h + 6, 1);
+            nk_label(ctx, "Recent folders:", NK_TEXT_LEFT);
+            for (i = 0; i < g.ws.recent.n; i++) {
+                char label[80];
+                shorten_left(g.ws.recent.paths[i], label, sizeof label, 44);
+                if (nk_button_label(ctx, label)) ws_open_folder(g.ws.recent.paths[i]);
+            }
+        }
+        return;
+    }
+
+    ws_basename(g.ws.root, base, sizeof base);
+    snprintf(title, sizeof title, "%s: %d / %d files%s", base, g.ws.nfiltered, g.ws.nfiles,
+             g.ws.truncated ? " (truncated)" : "");
+    nk_layout_row_dynamic(ctx, (float)row_h, 1);
+    nk_label(ctx, title, NK_TEXT_LEFT);
+    nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.ws.filter, sizeof g.ws.filter, nk_filter_default);
+    if (strcmp(g.ws.filter, g.ws.filter_applied) != 0 || g.ws.filter_version != g.ws.files_version) ws_rebuild_filter();
+
+    if (g.ws.nfiles == 0 && !loading) { /* an empty list is usually the "binaries only" filter, not an empty folder */
+        nk_layout_row_dynamic(ctx, 5.0f * (float)row_h, 1);
+        nk_label_wrap(ctx, "No programs found here. This list shows program files only (exe, dll, sys, so, apk, dex, jar, "
+                           "...). View > Show all file types lists everything in the folder.");
+    }
+    nk_layout_row_dynamic(ctx, r.h - 2 * ((float)row_h + sp) - TAB_ROW_H(row_h, sp) - 28 - (g.ws.nfiles == 0 && !loading ? 5.0f * (float)row_h + sp : 0), 1);
+    if (nk_list_view_begin(ctx, &v, "filelist", NK_WINDOW_BORDER, row_h, g.ws.nfiltered)) {
+        int i;
+        nk_layout_row_dynamic(ctx, (float)row_h, 1);
+        for (i = v.begin; i < v.end && i < g.ws.nfiltered; i++) {
+            const WsFile *f = &g.ws.files[g.ws.filtered[i]];
+            int open = strcmp(f->path, g.ws.program) == 0, busy = loading && strcmp(f->path, g.ws.loading) == 0;
+            int sel = open || busy;
+            char label[260], size[24];
+            ws_format_size(f->size, size, sizeof size);
+            snprintf(label, sizeof label, "%s%s  (%s)", busy ? "[loading] " : "", f->path, size);
+            if (nk_selectable_label(ctx, label, NK_TEXT_LEFT, &sel) && sel) {
+                if (loading) set_status("Still opening %s; wait for it to finish.", g.ws.loading);
+                else if (!open) ws_open_program(f->path);
+                else g.ws.tab = TAB_FUNCTIONS;
+            }
+        }
+        nk_list_view_end(&v);
+    }
+}
+
+static void pane_left(struct nk_context *ctx, int row_h)
+{
+    float ratio[2] = {0.5f, 0.5f};
+    int files = g.ws.tab == TAB_FILES, funcs = !files;
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 2, ratio);
+    if (nk_selectable_label(ctx, "Files", NK_TEXT_CENTERED, &files) && files) g.ws.tab = TAB_FILES;
+    if (nk_selectable_label(ctx, "Functions", NK_TEXT_CENTERED, &funcs) && funcs) g.ws.tab = TAB_FUNCTIONS;
+    if (g.ws.tab == TAB_FILES) pane_files(ctx, row_h);
+    else pane_functions(ctx, row_h);
+}
+
+static void pane_functions(struct nk_context *ctx, int row_h)
+{
+    struct nk_rect r = nk_window_get_content_region(ctx);
+    struct nk_list_view v;
+    char title[96];
+    float sp = ctx->style.window.spacing.y;
+
+    snprintf(title, sizeof title, "%d / %d functions", g.nfiltered, g.nfuncs);
+    nk_layout_row_dynamic(ctx, (float)row_h, 1);
+    nk_label(ctx, title, NK_TEXT_LEFT);
+    nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.filter, sizeof g.filter, nk_filter_default);
+    if (strcmp(g.filter, g.filter_applied) != 0 || g.filter_version != g.funcs_version) rebuild_filter();
+
+    nk_layout_row_dynamic(ctx, r.h - 2 * ((float)row_h + sp) - TAB_ROW_H(row_h, sp) - 28, 1);
+    if (nk_list_view_begin(ctx, &v, "fnlist", NK_WINDOW_BORDER, row_h, g.nfiltered)) {
+        int i;
+        nk_layout_row_dynamic(ctx, (float)row_h, 1);
+        for (i = v.begin; i < v.end && i < g.nfiltered; i++) {
+            int idx = g.filtered[i], sel = (idx == g.selected);
+            char label[140];
+            struct nk_rect bounds = nk_widget_bounds(ctx);
+            snprintf(label, sizeof label, "%s  %s", g.funcs[idx].addr, g.funcs[idx].name);
+            if (nk_selectable_label(ctx, label, NK_TEXT_LEFT, &sel) && sel) select_function(idx);
+            if (nk_input_mouse_clicked(&ctx->input, NK_BUTTON_RIGHT, bounds)) { /* right-click: open the action menu */
+                g.cm_open = g.cm_fresh = 1;
+                g.cm_idx = idx;
+                g.cm_x = ctx->input.mouse.pos.x;
+                g.cm_y = ctx->input.mouse.pos.y;
+            }
+        }
+        nk_list_view_end(&v);
+    }
+}
+
+static struct nk_color hl_color(HlClass c)
+{
+    switch (c) {
+    case HL_KEYWORD: return nk_rgb(197, 134, 192);
+    case HL_TYPE: return nk_rgb(86, 156, 214);
+    case HL_NUMBER: return nk_rgb(181, 206, 168);
+    case HL_STRING: return nk_rgb(206, 145, 120);
+    case HL_COMMENT: return nk_rgb(106, 153, 85);
+    case HL_PREPROC: return nk_rgb(155, 155, 155);
+    case HL_CALL: return nk_rgb(220, 220, 170);
+    default: return nk_rgb(220, 220, 220);
+    }
+}
+
+/* Lines injected by "Inject overflow annotations" (severity-tagged comments) keep their severity colour. */
+static int annotation_color(const char *s, int n, struct nk_color *out)
+{
+    int i = 0;
+    while (i < n && s[i] == ' ') i++;
+    if (n - i >= 5 && s[i] == '/' && s[i + 1] == '*' && s[i + 3] == '[') {
+        switch (s[i + 4]) {
+        case 'C': *out = nk_rgb(255, 95, 95); return 1;
+        case 'H': *out = nk_rgb(255, 160, 70); return 1;
+        case 'M': *out = nk_rgb(235, 205, 90); return 1;
+        case 'L': *out = nk_rgb(130, 205, 130); return 1;
+        }
+    }
+    return 0;
+}
+
+static float text_w(const struct nk_user_font *font, const char *s, int n)
+{
+    return n > 0 ? font->width(font->userdata, font->height, s, n) : 0.0f;
+}
+
+static void draw_code_row(struct nk_context *ctx, int r, float gutter_w, const char *needle)
+{
+    TextView *tv = &g.code;
+    const struct nk_user_font *font = ctx->style.font;
+    struct nk_command_buffer *canvas;
+    struct nk_rect b;
+    struct nk_color ac, none = nk_rgba(0, 0, 0, 0);
+    const char *s = tv->text + tv->start[r];
+    int n = (int)tv->length[r], head = r;
+    float tx, ty;
+    if (!nk_widget(&b, ctx)) return;
+    canvas = nk_window_get_canvas(ctx);
+    tx = b.x + gutter_w + 4.0f;
+    ty = b.y + (b.h - font->height) * 0.5f;
+
+    if (r == g.bar.goto_row) nk_fill_rect(canvas, b, 0, nk_rgba(90, 90, 40, 110));
+    if (needle[0]) {
+        int pos = 0, at, m = (int)strlen(needle);
+        while ((at = find_in_row(s, n, needle, pos)) >= 0) {
+            float x0 = tx + text_w(font, s, at), w = text_w(font, s + at, m);
+            nk_fill_rect(canvas, nk_rect(x0, b.y, w, b.h), 0,
+                         r == g.bar.cur_row ? nk_rgba(255, 170, 0, 150) : nk_rgba(120, 120, 60, 130));
+            pos = at + m;
+        }
+    }
+    if (gutter_w > 0) {
+        float pad = text_w(font, " ", 1);
+        if (!tv->cont[r]) {
+            char num[16];
+            int len = snprintf(num, sizeof num, "%d", g.hl_line[r]);
+            float w = text_w(font, num, len);
+            nk_draw_text(canvas, nk_rect(b.x + gutter_w - w - pad, ty, w + 2, font->height), num, len, font, none,
+                         nk_rgb(110, 110, 110));
+        }
+        nk_stroke_line(canvas, b.x + gutter_w, b.y, b.x + gutter_w, b.y + b.h, 1.0f, nk_rgb(60, 60, 60));
+    }
+
+    while (head > 0 && tv->cont[head]) head--;
+    if (annotation_color(tv->text + tv->start[head], (int)tv->length[head], &ac)) {
+        nk_draw_text(canvas, nk_rect(tx, ty, text_w(font, s, n) + 2, font->height), s, n, font, none, ac);
+    } else if (!g.settings.highlight) {
+        nk_draw_text(canvas, nk_rect(tx, ty, text_w(font, s, n) + 2, font->height), s, n, font, none,
+                     line_color(tv->text + tv->start[head], (int)tv->length[head]));
+    } else {
+        HlSpan sp[96];
+        int block = g.hl_blk[r], ns = hl_row(s, n, &block, sp, 96), k;
+        float x = tx;
+        for (k = 0; k < ns; k++) {
+            float w = text_w(font, s + sp[k].start, sp[k].len);
+            nk_draw_text(canvas, nk_rect(x, ty, w + 2, font->height), s + sp[k].start, sp[k].len, font, none,
+                         hl_color(sp[k].cls));
+            x += w;
+        }
+    }
+}
+
+/* The code pane's text area: line numbers, syntax colours, find highlights, scroll-to-match. */
+static void draw_code(struct nk_context *ctx, float height, float width)
+{
+    static const char sample[] = "0123456789abcdefghijklmnopqrstuvwxyz ";
+    TextView *tv = &g.code;
+    const struct nk_user_font *font = ctx->style.font;
+    float cw = font->width(font->userdata, font->height, sample, (int)sizeof sample - 1) / (float)(sizeof sample - 1);
+    int row_h = code_row_height(ctx), digits = 3, cols, i;
+    float gutter_w = 0.0f, old_sp = ctx->style.window.spacing.y;
+    const char *needle = g.bar.mode == BAR_FIND ? g.bar.text : "";
+    struct nk_list_view v;
+
+    if (g.settings.line_numbers) {
+        int maxline = g.hl_rows > 0 ? g.hl_line[g.hl_rows - 1] : 0;
+        while (maxline >= 1000) {
+            digits++;
+            maxline /= 10;
+        }
+        gutter_w = cw * (float)(digits + 2);
+    }
+    cols = cw > 1.0f ? (int)((width - 30.0f - gutter_w) / cw) : 80;
+    tv_layout(tv, cols);
+
+    if (g.hl_version != tv->version || g.hl_cols != tv->built_cols || g.hl_rows != tv->nlines) {
+        if (tv->nlines > g.hl_cap) {
+            int nc = tv->nlines + 256;
+            unsigned char *b = (unsigned char *)realloc(g.hl_blk, (size_t)nc);
+            int *l = (int *)realloc(g.hl_line, (size_t)nc * sizeof(int));
+            if (b) g.hl_blk = b;
+            if (l) g.hl_line = l;
+            if (b && l) g.hl_cap = nc;
+        }
+        if (tv->nlines <= g.hl_cap) {
+            hl_row_states(tv->text, tv->start, tv->length, tv->cont, tv->nlines, g.hl_blk, g.hl_line);
+            g.hl_rows = tv->nlines;
+            g.hl_cols = tv->built_cols;
+            g.hl_version = tv->version;
+        }
+    }
+    if (g.hl_rows != tv->nlines) return; /* out of memory: draw nothing rather than read stale rows */
+
+    if (g.bar.seen_version != tv->version || strcmp(g.bar.applied, needle) != 0) {
+        int changed = strcmp(g.bar.applied, needle) != 0;
+        snprintf(g.bar.applied, sizeof g.bar.applied, "%s", needle);
+        g.bar.seen_version = tv->version;
+        g.bar.count = find_count(tv, needle);
+        if (changed) {
+            g.bar.cur_row = find_next_row(tv, needle, g.bar.cur_row >= 0 ? g.bar.cur_row - 1 : -1, 1);
+            g.bar.scroll_to = g.bar.cur_row >= 0;
+        } else {
+            g.bar.cur_row = -1;
+        }
+    }
+    if (g.bar.goto_version != tv->version && g.bar.goto_row >= 0) g.bar.goto_row = -1;
+
+    {
+        int target = -1;
+        if (g.bar.scroll_to && g.bar.cur_row >= 0) target = g.bar.cur_row;
+        if (g.bar.scroll_to_row >= 0) target = g.bar.scroll_to_row;
+        if (target >= 0) {
+            float y = (float)target * (float)row_h - height / 3.0f;
+            nk_group_set_scroll(ctx, "code", 0, (nk_uint)(y > 0 ? y : 0));
+        }
+        g.bar.scroll_to = 0;
+        g.bar.scroll_to_row = -1;
+    }
+
+    nk_layout_row_dynamic(ctx, height > 40 ? height : 40, 1);
+    ctx->style.window.spacing.y = 0;
+    if (nk_list_view_begin(ctx, &v, "code", NK_WINDOW_BORDER, row_h, tv->nlines)) {
+        nk_layout_row_dynamic(ctx, (float)row_h, 1);
+        for (i = v.begin; i < v.end && i < tv->nlines; i++) draw_code_row(ctx, i, gutter_w, needle);
+        nk_list_view_end(&v);
+    }
+    ctx->style.window.spacing.y = old_sp;
+}
+
+static void code_bar(struct nk_context *ctx, int row_h)
+{
+    nk_flags fl;
+    if (g.bar.mode == BAR_FIND) {
+        float ratio[6] = {0.10f, 0.42f, 0.10f, 0.10f, 0.18f, 0.10f};
+        char info[48];
+        nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 6, ratio);
+        nk_label(ctx, "Find", NK_TEXT_LEFT);
+        if (g.bar.focus) {
+            nk_edit_focus(ctx, NK_EDIT_DEFAULT);
+            g.bar.focus = 0;
+        }
+        fl = nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD | NK_EDIT_SIG_ENTER, g.bar.text, sizeof g.bar.text,
+                                            nk_filter_default);
+        if (fl & NK_EDIT_COMMITED) {
+            find_step(1);
+            g.bar.focus = 1; /* keep typing / pressing Enter */
+        }
+        if (nk_button_label(ctx, "Prev")) find_step(0);
+        if (nk_button_label(ctx, "Next")) find_step(1);
+        if (!g.bar.text[0]) snprintf(info, sizeof info, " ");
+        else if (g.bar.count == 0) snprintf(info, sizeof info, "no match");
+        else snprintf(info, sizeof info, "%d match%s", g.bar.count, g.bar.count == 1 ? "" : "es");
+        nk_label(ctx, info, NK_TEXT_CENTERED);
+        if (nk_button_label(ctx, "x")) g.bar.mode = BAR_NONE;
+    } else if (g.bar.mode == BAR_GOTO) {
+        float ratio[5] = {0.10f, 0.52f, 0.12f, 0.16f, 0.10f};
+        nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 5, ratio);
+        nk_label(ctx, "Go to", NK_TEXT_LEFT);
+        if (g.bar.focus) {
+            nk_edit_focus(ctx, NK_EDIT_DEFAULT);
+            g.bar.focus = 0;
+        }
+        fl = nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD | NK_EDIT_SIG_ENTER, g.bar.gtext, sizeof g.bar.gtext,
+                                            nk_filter_default);
+        if (nk_button_label(ctx, "Go") || (fl & NK_EDIT_COMMITED)) {
+            do_goto();
+            if (g.bar.msg[0]) {
+                set_status("%s", g.bar.msg);
+                g.bar.focus = 1;
+            }
+        }
+        nk_label(ctx, "line | 0xADDR | name", NK_TEXT_LEFT);
+        if (nk_button_label(ctx, "x")) g.bar.mode = BAR_NONE;
+    }
+}
+
+static void pane_code(struct nk_context *ctx, int row_h)
+{
+    struct nk_rect r = nk_window_get_content_region(ctx);
+    float sp = ctx->style.window.spacing.y;
+    static const char *const mode_name[] = {"original", "refactored", "annotated"};
+    char title[160];
+    float ratio[5] = {0.06f, 0.06f, 0.44f, 0.20f, 0.24f};
+    float used = (float)row_h + 4 + sp;
+    int can_back = g.hist_pos > 0, can_fwd = g.hist_pos + 1 < g.hist_n;
+
+    snprintf(title, sizeof title, "%s [%s]%s", g.cur_name[0] ? g.cur_name : "(no function selected)",
+             mode_name[g.view], g.decompiling ? " ..." : "");
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 5, ratio);
+    if (!can_back) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, "<")) g.ws.action = ACT_BACK;
+    if (!can_back) nk_widget_disable_end(ctx);
+    if (!can_fwd) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, ">")) g.ws.action = ACT_FORWARD;
+    if (!can_fwd) nk_widget_disable_end(ctx);
+    nk_label(ctx, title, NK_TEXT_LEFT);
+    if (nk_button_label(ctx, "Copy") && g.shown_code) copy_to_clipboard(g.shown_code);
+    if (g.view == VIEW_ORIGINAL || !g.orig_code) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, "Revert") && g.orig_code) show_code(g.orig_code, VIEW_ORIGINAL);
+    if (g.view == VIEW_ORIGINAL || !g.orig_code) nk_widget_disable_end(ctx);
+
+    if (g.bar.mode != BAR_NONE) {
+        code_bar(ctx, row_h);
+        used += (float)row_h + 4 + sp;
+    }
+    if (g.code_scroll_reset) {
+        nk_group_set_scroll(ctx, "code", 0, 0);
+        g.code_scroll_reset = 0;
+        g.bar.scroll_to = 0;
+    }
+    draw_code(ctx, r.h - used - 28, r.w);
+}
+
+/* ---- settings window ----------------------------------------------------- */
+
+static void sui_row(struct nk_context *ctx, int row_h, const char *label, char *buf, int cap, nk_plugin_filter filter)
+{
+    float ratio[2] = {0.22f, 0.78f};
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 2, ratio);
+    nk_label(ctx, label, NK_TEXT_LEFT);
+    nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, buf, cap, filter);
+}
+
+static void sui_heading(struct nk_context *ctx, int row_h, const char *text)
+{
+    nk_layout_row_dynamic(ctx, (float)row_h + 6, 1);
+    nk_label_colored(ctx, text, NK_TEXT_LEFT, nk_rgb(120, 180, 255));
+}
+
+static void sui_probe_line(struct nk_context *ctx, int row_h, const Probe *p, const char *idle)
+{
+    nk_layout_row_dynamic(ctx, (float)row_h, 1);
+    if (p->state == PROBE_RUNNING) nk_label(ctx, "Testing ...", NK_TEXT_LEFT);
+    else if (p->state == PROBE_DONE) nk_label_colored(ctx, p->message, NK_TEXT_LEFT, p->ok ? nk_rgb(130, 205, 130) : nk_rgb(255, 110, 110));
+    else nk_label(ctx, idle, NK_TEXT_LEFT);
+}
+
+static void sui_status(struct nk_context *ctx, int row_h, int ok, const char *text)
+{
+    char line[700];
+    snprintf(line, sizeof line, "%s%s", ok ? "Using: " : "", text);
+    nk_layout_row_dynamic(ctx, (float)row_h, 1);
+    nk_label_colored(ctx, line, NK_TEXT_LEFT, ok ? nk_rgb(130, 205, 130) : nk_rgb(255, 110, 110));
+}
+
+static void sui_collect_numbers(SettingsUi *u)
+{
+    u->d.bridge_port = atoi(u->bridge_port);
+    u->d.llm.port = atoi(u->llm_port);
+    u->d.llm.num_ctx = atoi(u->ctx);
+    u->d.llm.max_tokens = atoi(u->maxtok);
+    u->d.llm.temperature = atof(u->temp);
+}
+
+static void sui_tab_connections(struct nk_context *ctx, int row_h)
+{
+    SettingsUi *u = &g.sui;
+    float ratio[2] = {0.22f, 0.78f};
+    int p;
+    static const char *const think_name[] = {"Server default", "Off", "On"};
+
+    sui_heading(ctx, row_h, "Ghidra bridge (decompiler)");
+    sui_row(ctx, row_h, "Host", u->d.bridge_host, sizeof u->d.bridge_host, nk_filter_default);
+    sui_row(ctx, row_h, "Port", u->bridge_port, sizeof u->bridge_port, nk_filter_decimal);
+    {
+        char key[800];
+        snprintf(key, sizeof key, "%s|%s|%s", u->d.ghidra_dir, u->d.python_cmd, u->d.bridge_dir);
+        if (strcmp(key, u->detect_key) != 0) sui_detect(u);
+    }
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+    nk_checkbox_label(ctx, "Start the Ghidra bridge automatically with Jix", &u->d.bridge_autostart);
+    sui_row(ctx, row_h, "Ghidra", u->d.ghidra_dir, sizeof u->d.ghidra_dir, nk_filter_default);
+    sui_status(ctx, row_h, u->ghidra_ok, u->ghidra_ok ? u->ghidra_found : "not found: set the folder that contains ghidraRun.bat");
+    sui_row(ctx, row_h, "Python", u->d.python_cmd, sizeof u->d.python_cmd, nk_filter_default);
+    sui_status(ctx, row_h, 1, u->python_found);
+    sui_row(ctx, row_h, "Bridge", u->d.bridge_dir, sizeof u->d.bridge_dir, nk_filter_default);
+    sui_status(ctx, row_h, u->bridge_ok, u->bridge_ok ? u->bridge_found : "not found: bridge\\__main__.py is missing near jix.exe");
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 2);
+    if (nk_button_label(ctx, "Test connection")) {
+        sui_collect_numbers(u);
+        probe_start_bridge(&g.probe_bridge, u->d.bridge_host, u->d.bridge_port);
+    }
+    nk_label(ctx, "python -m bridge [binary]", NK_TEXT_LEFT);
+    sui_probe_line(ctx, row_h, &g.probe_bridge, "Not tested.");
+
+    sui_heading(ctx, row_h, "Model server");
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 2, ratio);
+    nk_label(ctx, "Provider", NK_TEXT_LEFT);
+    if (nk_combo_begin_label(ctx, llm_provider_name(u->d.llm.provider), nk_vec2(300, 4.0f * ((float)row_h + 6)))) {
+        nk_layout_row_dynamic(ctx, (float)row_h + 2, 1);
+        for (p = 0; p < LLM_PROVIDER_COUNT; p++) {
+            if (nk_combo_item_label(ctx, llm_provider_name((LlmProvider)p), NK_TEXT_LEFT)) {
+                sui_collect_numbers(u);
+                llm_config_set_provider(&u->d.llm, (LlmProvider)p);
+                sui_fill_buffers(u);
+                probe_cancel(&g.probe_model);
+            }
+        }
+        nk_combo_end(ctx);
+    }
+    sui_row(ctx, row_h, "Host", u->d.llm.host, sizeof u->d.llm.host, nk_filter_default);
+    sui_row(ctx, row_h, "Port", u->llm_port, sizeof u->llm_port, nk_filter_decimal);
+    sui_row(ctx, row_h, "Path", u->d.llm.path, sizeof u->d.llm.path, nk_filter_default);
+    if (llm_provider_is_openai(u->d.llm.provider)) {
+        float kr[3] = {0.22f, 0.54f, 0.24f};
+        nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 3, kr);
+        nk_label(ctx, "API key", NK_TEXT_LEFT);
+        if (u->show_key) {
+            nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, u->d.llm.api_key, sizeof u->d.llm.api_key, nk_filter_default);
+        } else {
+            char mask[sizeof u->d.llm.api_key];
+            size_t n = strlen(u->d.llm.api_key);
+            memset(mask, '*', n);
+            mask[n] = '\0';
+            nk_label(ctx, n ? mask : "(none)", NK_TEXT_LEFT);
+        }
+        nk_checkbox_label(ctx, "Show / edit", &u->show_key);
+    }
+    sui_row(ctx, row_h, "Model", u->d.llm.model, sizeof u->d.llm.model, nk_filter_default);
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 2);
+    if (nk_button_label(ctx, "Test connection / list models")) {
+        sui_collect_numbers(u);
+        probe_start_models(&g.probe_model, &u->d.llm);
+    }
+    nk_label(ctx, llm_provider_is_openai(u->d.llm.provider) ? "LM Studio: start its local server first" : "ollama serve", NK_TEXT_LEFT);
+    sui_probe_line(ctx, row_h, &g.probe_model, "Not tested.");
+    if (g.probe_model.state == PROBE_DONE && g.probe_model.ok && g.probe_model.nmodels > 0) {
+        int i, rows = g.probe_model.nmodels < 6 ? g.probe_model.nmodels : 6;
+        nk_layout_row_dynamic(ctx, (float)row_h, 1);
+        nk_label(ctx, "Click a model to use it:", NK_TEXT_LEFT);
+        nk_layout_row_dynamic(ctx, (float)rows * ((float)row_h + 4) + 8, 1);
+        if (nk_group_begin(ctx, "sui_models", NK_WINDOW_BORDER)) {
+            nk_layout_row_dynamic(ctx, (float)row_h, 1);
+            for (i = 0; i < g.probe_model.nmodels; i++) {
+                int sel = strcmp(g.probe_model.models[i], u->d.llm.model) == 0;
+                if (nk_selectable_label(ctx, g.probe_model.models[i], NK_TEXT_LEFT, &sel) && sel)
+                    snprintf(u->d.llm.model, sizeof u->d.llm.model, "%s", g.probe_model.models[i]);
+            }
+            nk_group_end(ctx);
+        }
+    }
+    sui_row(ctx, row_h, "Context", u->ctx, sizeof u->ctx, nk_filter_decimal);
+    sui_row(ctx, row_h, "Temperature", u->temp, sizeof u->temp, nk_filter_float);
+    sui_row(ctx, row_h, "Max reply", u->maxtok, sizeof u->maxtok, nk_filter_decimal); /* tokens; 0 = no limit */
+    if (!llm_provider_is_openai(u->d.llm.provider)) {
+        int idx = u->d.llm.think + 1;
+        nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 2, ratio);
+        nk_label(ctx, "Thinking", NK_TEXT_LEFT);
+        if (nk_combo_begin_label(ctx, think_name[idx], nk_vec2(300, 3.0f * ((float)row_h + 6)))) {
+            nk_layout_row_dynamic(ctx, (float)row_h + 2, 1);
+            for (p = 0; p < 3; p++)
+                if (nk_combo_item_label(ctx, think_name[p], NK_TEXT_LEFT)) u->d.llm.think = p - 1;
+            nk_combo_end(ctx);
+        }
+    }
+    sui_heading(ctx, row_h, "AI agent");
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+    nk_checkbox_label(ctx, "Apply safe AI edits at once (comments, naming FUN_ functions); undo in the edit history",
+                      &u->d.agent_auto_safe);
+    nk_checkbox_label(ctx, "Auto-approve ALL AI edits (renames of named functions and variables too)", &u->d.agent_auto_approve);
+    sui_row(ctx, row_h, "Max steps", u->steps, sizeof u->steps, nk_filter_decimal);
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+    nk_checkbox_label(ctx, "Summarise long conversations before the context window fills up", &u->d.agent_compact);
+    sui_row(ctx, row_h, "Reasoner", u->d.reasoner_model, sizeof u->d.reasoner_model, nk_filter_default);
+    nk_layout_row_dynamic(ctx, (float)row_h * 3 + 6, 1);
+    nk_label_wrap(ctx, "Reasoner: optional second model (same server) that thinks but cannot use tools; the agent asks it "
+                       "when it needs to work out what code does. Leave empty to use one model. Context size above must "
+                       "match what the model was loaded with.");
+    nk_layout_row_dynamic(ctx, (float)row_h * 2 + 6, 1);
+    nk_label_wrap(ctx, "Only loopback addresses are accepted: decompiled code and prompts never leave this machine. "
+                       "The API key is stored unencrypted in your settings file.");
+}
+
+static void sui_tab_tools(struct nk_context *ctx, int row_h)
+{
+    SettingsUi *u = &g.sui;
+    float ratio[2] = {0.28f, 0.72f};
+    int i;
+    nk_layout_row_dynamic(ctx, (float)row_h * 4 + 12, 1);
+    nk_label_wrap(ctx, "External tools appear in the Tools menu. The command line may use {file} (open program, full path), "
+                       "{code} (the shown code, written to a temporary file), {func} and {addr} (selected function). "
+                       "Example:  notepad.exe {code}");
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 2, ratio);
+    nk_label(ctx, "Menu name", NK_TEXT_LEFT);
+    nk_label(ctx, "Command line", NK_TEXT_LEFT);
+    for (i = 0; i < SETTINGS_TOOLS_MAX; i++) {
+        nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 2, ratio);
+        nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, u->d.tools[i].name, sizeof u->d.tools[i].name, nk_filter_default);
+        nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, u->d.tools[i].cmd, sizeof u->d.tools[i].cmd, nk_filter_default);
+    }
+}
+
+static void sui_tab_editor(struct nk_context *ctx, int row_h)
+{
+    SettingsUi *u = &g.sui;
+    char label[48];
+    float ratio[2] = {0.30f, 0.70f};
+    snprintf(label, sizeof label, "Zoom: %d%%", u->d.zoom_pct);
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 2, ratio);
+    nk_label(ctx, label, NK_TEXT_LEFT);
+    nk_slider_int(ctx, ZOOM_MIN, &u->d.zoom_pct, ZOOM_MAX, 5);
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+    nk_checkbox_label(ctx, "Show line numbers in the code view", &u->d.line_numbers);
+    nk_checkbox_label(ctx, "Syntax highlighting", &u->d.highlight);
+    nk_layout_row_dynamic(ctx, (float)row_h * 3, 1);
+    nk_label_wrap(ctx, "Shortcuts: Ctrl+= / Ctrl+- / Ctrl+0 or Ctrl+mouse wheel change the zoom. Help > Keyboard Shortcuts lists the rest.");
+}
+
+static void draw_settings(struct nk_context *ctx, int w, int h, int row_h)
+{
+    SettingsUi *u = &g.sui;
+    float ww = w < 800 ? (float)w - 20 : 780, wh = h < 720 ? (float)h - 20 : 700;
+    struct nk_rect bounds = nk_rect(((float)w - ww) / 2, ((float)h - wh) / 2, ww, wh);
+    if (!u->open) return;
+    if (nk_begin_titled(ctx, "settings", "Settings", bounds,
+                        NK_WINDOW_BORDER | NK_WINDOW_MOVABLE | NK_WINDOW_TITLE | NK_WINDOW_CLOSABLE |
+                            NK_WINDOW_NO_SCROLLBAR)) {
+        struct nk_rect r = nk_window_get_content_region(ctx);
+        float sp = ctx->style.window.spacing.y;
+        float body_h = r.h - 2 * ((float)row_h + 6 + sp) - ((float)row_h + 4 + sp) - 24;
+        int t0 = u->tab == SUI_TAB_CONN, t1 = u->tab == SUI_TAB_TOOLS, t2 = u->tab == SUI_TAB_EDITOR;
+
+        nk_layout_row_dynamic(ctx, (float)row_h + 6, 3);
+        if (nk_selectable_label(ctx, "Connections", NK_TEXT_CENTERED, &t0) && t0) u->tab = SUI_TAB_CONN;
+        if (nk_selectable_label(ctx, "Tools", NK_TEXT_CENTERED, &t1) && t1) u->tab = SUI_TAB_TOOLS;
+        if (nk_selectable_label(ctx, "Editor", NK_TEXT_CENTERED, &t2) && t2) u->tab = SUI_TAB_EDITOR;
+
+        nk_layout_row_dynamic(ctx, body_h > 100 ? body_h : 100, 1);
+        if (nk_group_begin(ctx, "sui_body", NK_WINDOW_BORDER)) {
+            if (u->tab == SUI_TAB_CONN) sui_tab_connections(ctx, row_h);
+            else if (u->tab == SUI_TAB_TOOLS) sui_tab_tools(ctx, row_h);
+            else sui_tab_editor(ctx, row_h);
+            nk_group_end(ctx);
+        }
+
+        nk_layout_row_dynamic(ctx, (float)row_h + 6, 1);
+        if (u->err[0]) nk_label_colored(ctx, u->err, NK_TEXT_LEFT, nk_rgb(255, 110, 110));
+        else nk_label_colored(ctx, u->note, NK_TEXT_LEFT, nk_rgb(130, 205, 130));
+
+        nk_layout_row_dynamic(ctx, (float)row_h + 4, 3);
+        if (nk_button_label(ctx, "Save & Close")) sui_apply(1);
+        if (nk_button_label(ctx, "Apply")) sui_apply(0);
+        if (nk_button_label(ctx, "Cancel")) u->open = 0;
+    }
+    nk_end(ctx);
+    if (nk_window_is_closed(ctx, "settings") || nk_window_is_hidden(ctx, "settings")) u->open = 0;
+}
+
+static void pane_llm(struct nk_context *ctx, int row_h)
+{
+    struct nk_rect r = nk_window_get_content_region(ctx);
+    float sp = ctx->style.window.spacing.y;
+    float model_ratio[2] = {0.2f, 0.8f}, prompt_ratio[2] = {0.78f, 0.22f}, opt_ratio[3] = {0.34f, 0.42f, 0.24f};
+    int agent_busy = g.agent && agent_state(g.agent) != AG_IDLE;
+    int agent_on = g.settings.agent_mode;
+    int busy = llm_busy(g.llm) || agent_busy;
+    int can_run = g.orig_code != NULL && !busy && !g.decompiling;
+    int can_agent = g.ws.program[0] && strcmp(g.ws.state, "ready") == 0 && !busy;
+    int can_send = agent_on ? can_agent : can_run;
+    int refactor_ok = g.has_refactor && strcmp(g.refactor_addr, g.cur_addr) == 0;
+    int overflow_ok = g.has_overflow && g.overflow.n > 0 && strcmp(g.overflow_addr, g.cur_addr) == 0;
+    float rows_h = 6 * ((float)row_h + sp) + 14 + sp; /* fixed rows below/above the log */
+    int before_mode, before_auto;
+    nk_flags fl;
+
+    int show_cont = agent_on && can_agent && g.agent && agent_can_continue(g.agent);
+
+    if (g.ag_awaiting) rows_h += 3.0f * (float)row_h + (float)row_h + 4 + 2 * sp;
+    if (show_cont) rows_h += (float)row_h + 4 + sp;
+
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h, 2, model_ratio);
+    nk_label(ctx, "Model", NK_TEXT_LEFT);
+    if (busy) nk_widget_disable_begin(ctx);
+    nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.model, sizeof g.model, nk_filter_default);
+    if (busy) nk_widget_disable_end(ctx);
+
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 3);
+    if (!can_run) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, "Refactor")) start_run(mcp_tool_find(TOOL_REFACTOR));
+    if (nk_button_label(ctx, "Overflows")) start_run(mcp_tool_find(TOOL_OVERFLOW));
+    if (!can_run) nk_widget_disable_end(ctx);
+    if (!busy) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, "Cancel")) {
+        if (agent_busy) {
+            agent_cancel(g.agent);
+        } else {
+            llm_cancel(g.llm);
+            g.run_active = 0;
+            chat_printf("\n(cancelled)\n\n");
+            set_status("LLM: cancelled.");
+        }
+    }
+    if (!busy) nk_widget_disable_end(ctx);
+
+    /* agent controls */
+    before_mode = g.settings.agent_mode;
+    before_auto = g.settings.agent_auto_approve;
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 3, opt_ratio);
+    nk_checkbox_label(ctx, g.settings.agent_mode ? "Agent mode: ON" : "Agent mode: off", &g.settings.agent_mode);
+    nk_checkbox_label(ctx, g.settings.agent_auto_approve ? "Auto-approve: ON" : "Auto-approve: off",
+                      &g.settings.agent_auto_approve);
+    if (!g.agent || agent_busy) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, "New chat") && g.agent) {
+        agent_reset(g.agent);
+        chat_printf("(agent conversation cleared)\n\n");
+    }
+    if (!g.agent || agent_busy) nk_widget_disable_end(ctx);
+    if (g.settings.agent_mode != before_mode) {
+        settings_save(&g.settings, g.settings_file);
+        if (g.settings.agent_mode)
+            chat_printf("(agent mode: the AI can search functions, read code, callers, strings and disassembly by itself, and "
+                        "propose renames and comments that you approve. The model must support tool calling, e.g. Qwen 2.5/3, "
+                        "Llama 3.1+, Mistral.)\n\n");
+    }
+    if (g.settings.agent_auto_approve != before_auto) {
+        agent_set_options(g.agent, g.settings.agent_auto_approve, g.settings.agent_max_steps);
+        settings_save(&g.settings, g.settings_file);
+    }
+
+    if (show_cont) { /* a run stopped at the step limit (or failed): carry on from where it was */
+        nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+        if (nk_button_label(ctx, "Continue the last run")) {
+            agent_set_options(g.agent, g.settings.agent_auto_approve, g.settings.agent_max_steps);
+            if (agent_continue(g.agent) == 0) set_status("Agent: working...");
+            else set_status("Agent: could not continue (%s).", llm_last_error(g.llm)[0] ? llm_last_error(g.llm) : "busy");
+        }
+    }
+
+    if (g.chat.version != g.chat_seen_version) { /* follow the stream */
+        nk_group_set_scroll(ctx, "chat", 0, (nk_uint)(g.chat.nlines * code_row_height(ctx)));
+        g.chat_seen_version = g.chat.version;
+    }
+    draw_lines(ctx, &g.chat, "chat", r.h - rows_h - 28, r.w);
+
+    if (g.ag_awaiting) { /* the AI proposes an edit: show exactly what it is and ask */
+        char text[480];
+        snprintf(text, sizeof text, "The AI wants to %s.", g.ag_summary);
+        nk_layout_row_dynamic(ctx, 3.0f * (float)row_h, 1);
+        nk_label_wrap(ctx, text);
+        nk_layout_row_dynamic(ctx, (float)row_h + 4, 3);
+        if (nk_button_label(ctx, "Approve")) g.ag_answer = 1;
+        if (nk_button_label(ctx, "Deny")) g.ag_answer = 2;
+        if (nk_button_label(ctx, "Allow all")) g.ag_answer = 3;
+    }
+
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 2, prompt_ratio);
+    fl = nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD | NK_EDIT_SIG_ENTER, g.prompt, sizeof g.prompt,
+                                        nk_filter_default);
+    if (!can_send) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, agent_on ? "Send" : "Ask") || (fl & NK_EDIT_COMMITED)) {
+        if (agent_on) ag_start_message();
+        else start_run(NULL);
+    }
+    if (!can_send) nk_widget_disable_end(ctx);
+
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+    if (!refactor_ok) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, "Inject refactored code")) show_code(g.refactor.code, VIEW_REFACTORED);
+    if (!refactor_ok) nk_widget_disable_end(ctx);
+    nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+    if (!overflow_ok || !g.orig_code) nk_widget_disable_begin(ctx);
+    if (nk_button_label(ctx, "Inject overflow annotations")) {
+        char *annotated = analysis_annotate_code(g.orig_code, &g.overflow);
+        if (annotated) {
+            show_code(annotated, VIEW_ANNOTATED);
+            free(annotated);
+        }
+    }
+    if (!overflow_ok || !g.orig_code) nk_widget_disable_end(ctx);
+}
+
+/* A floating window with what the models reasoned (reasoning_content / <think> text), live. */
+static void draw_think(struct nk_context *ctx, int w, int h, int row_h)
+{
+    float ww = w < 720 ? (float)w - 40 : 580, wh = h < 640 ? (float)h - 90 : 480;
+    struct nk_rect bounds = nk_rect((float)w * 0.22f + 16, 80, ww, wh); /* over the code view, clear of the chat pane */
+    if (!g.think_open) return;
+    if (nk_begin_titled(ctx, "think", "AI thinking", bounds,
+                        NK_WINDOW_BORDER | NK_WINDOW_MOVABLE | NK_WINDOW_SCALABLE | NK_WINDOW_TITLE | NK_WINDOW_CLOSABLE |
+                            NK_WINDOW_NO_SCROLLBAR)) {
+        struct nk_rect r = nk_window_get_content_region(ctx);
+        float sp = ctx->style.window.spacing.y;
+        int active = g.agent && agent_state(g.agent) != AG_IDLE;
+        float ratio[2] = {0.25f, 0.75f};
+
+        nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 2, ratio);
+        if (nk_button_label(ctx, "Clear")) {
+            tv_clear(&g.think);
+            g.think_started = 0;
+        }
+        nk_label(ctx, active ? "The model is working..." : "Idle.", NK_TEXT_LEFT);
+        if (!g.think.len) {
+            nk_layout_row_dynamic(ctx, (float)row_h * 5, 1);
+            nk_label_wrap(ctx, "Nothing yet. Reasoning models (Qwen3, DeepSeek-R1 distills, gpt-oss) stream their thoughts "
+                               "here while the agent works; so does the second 'reasoner' model if one is set in Settings. "
+                               "Models that do not reason leave this empty.");
+        } else {
+            if (g.think.version != g.think_seen_version) { /* follow the stream */
+                nk_group_set_scroll(ctx, "think_log", 0, (nk_uint)(g.think.nlines * code_row_height(ctx)));
+                g.think_seen_version = g.think.version;
+            }
+            draw_lines(ctx, &g.think, "think_log", r.h - ((float)row_h + 2 + sp) - 12, r.w);
+        }
+    }
+    nk_end(ctx);
+    if (nk_window_is_closed(ctx, "think") || nk_window_is_hidden(ctx, "think")) g.think_open = 0;
+}
+
+/* "text" cut to about `cols` characters, on one line. */
+static void fit_line(const char *s, int cols, char *out, size_t n)
+{
+    size_t i = 0;
+    if (cols < 8) cols = 8;
+    for (; s[i] && i + 1 < n && i < (size_t)cols; i++) out[i] = (unsigned char)s[i] < 32 ? ' ' : s[i];
+    if (s[i] && i >= 3) out[i - 1] = out[i - 2] = out[i - 3] = '.';
+    out[i] = '\0';
+}
+
+static const char *edit_kind_label(const char *kind)
+{
+    if (!strcmp(kind, "rename_function")) return "rename";
+    if (!strcmp(kind, "rename_variable")) return "variable";
+    if (!strcmp(kind, "set_comment")) return "comment";
+    return kind;
+}
+
+/* What the AI (and you) learned and changed: saved notes, and the edit history with Undo. */
+static void draw_notes(struct nk_context *ctx, int w, int h, int row_h)
+{
+    float ww = w < 780 ? (float)w - 40 : 660, wh = h < 660 ? (float)h - 90 : 540;
+    struct nk_rect bounds = nk_rect((float)w * 0.22f + 50, 110, ww, wh);
+    if (!g.nw_open) return;
+    if (strcmp(g.nw_filter, g.nw_filter_seen) != 0) {
+        snprintf(g.nw_filter_seen, sizeof g.nw_filter_seen, "%s", g.nw_filter);
+        g.nw_stale = 1;
+    }
+    if (g.nw_stale && nb_now_ms() >= g.nw_next_ms) {
+        g.nw_next_ms = nb_now_ms() + 300u;
+        nw_request();
+    }
+    if (nk_begin_titled(ctx, "notes", "Notes and edit history", bounds,
+                        NK_WINDOW_BORDER | NK_WINDOW_MOVABLE | NK_WINDOW_SCALABLE | NK_WINDOW_TITLE | NK_WINDOW_CLOSABLE |
+                            NK_WINDOW_NO_SCROLLBAR)) {
+        struct nk_rect r = nk_window_get_content_region(ctx);
+        float sp = ctx->style.window.spacing.y, rh = (float)row_h;
+        float list_h = r.h - (rh + 6 + sp) - (rh + 2 + sp) - 3 * rh - (rh + 4 + sp) - (rh + sp) - 4 * sp - 16;
+        static const char sample[] = "0123456789abcdefghijklmnopqrstuvwxyz ";
+        const struct nk_user_font *font = ctx->style.font;
+        float cw = font->width(font->userdata, font->height, sample, (int)sizeof sample - 1) / (float)(sizeof sample - 1);
+        int cols = cw > 1.0f ? (int)((r.w * 0.74f) / cw) : 60, nn = 0, nj = 0;
+        float ratio[3] = {0.76f, 0.12f, 0.12f}, frat[2] = {0.14f, 0.86f};
+        const cJSON *rows, *e;
+        int t0, t1;
+        char head[48];
+
+        if (g.nw_notes) nn = (int)jnum_of(g.nw_notes, "total");
+        if (g.nw_journal) nj = (int)jnum_of(g.nw_journal, "total");
+        t0 = g.nw_tab == 0;
+        t1 = g.nw_tab == 1;
+        nk_layout_row_dynamic(ctx, rh + 6, 2);
+        snprintf(head, sizeof head, "Notes (%d)", nn);
+        if (nk_selectable_label(ctx, head, NK_TEXT_CENTERED, &t0) && t0) g.nw_tab = 0;
+        snprintf(head, sizeof head, "Edit history (%d)", nj);
+        if (nk_selectable_label(ctx, head, NK_TEXT_CENTERED, &t1) && t1) g.nw_tab = 1;
+
+        nk_layout_row(ctx, NK_DYNAMIC, rh + 2, 2, frat);
+        if (g.nw_tab == 0) {
+            nk_label(ctx, "Filter", NK_TEXT_LEFT);
+            nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.nw_filter, sizeof g.nw_filter, nk_filter_default);
+        } else {
+            nk_label(ctx, "", NK_TEXT_LEFT);
+            nk_label(ctx, "Newest first. Undo puts back what an edit replaced (refused if it was changed again).", NK_TEXT_LEFT);
+        }
+
+        nk_layout_row_dynamic(ctx, list_h > 80 ? list_h : 80, 1);
+        if (nk_group_begin(ctx, "nw_list", NK_WINDOW_BORDER)) {
+            if (g.nw_tab == 0) {
+                rows = g.nw_notes ? cJSON_GetObjectItemCaseSensitive(g.nw_notes, "notes") : NULL;
+                if (!nn) {
+                    nk_layout_row_dynamic(ctx, rh * 3, 1);
+                    nk_label_wrap(ctx, "No notes yet. Ask the AI to explain a function (right-click it in the list); it saves a "
+                                       "one-line summary here, and they are kept with the program between sessions.");
+                }
+                cJSON_ArrayForEach(e, rows)
+                {
+                    char line[400], full[700], fit[400];
+                    const cJSON *at = cJSON_GetObjectItemCaseSensitive(e, "address");
+                    int has_addr = cJSON_IsString(at) && at->valuestring, sel = 0;
+                    if (has_addr) snprintf(full, sizeof full, "%s %s: %s", at->valuestring, jstr_of(e, "name"), jstr_of(e, "text"));
+                    else snprintf(full, sizeof full, "note: %s", jstr_of(e, "text"));
+                    fit_line(full, cols, fit, sizeof fit);
+                    snprintf(line, sizeof line, "%s", fit);
+                    nk_layout_row(ctx, NK_DYNAMIC, rh + 2, 3, ratio);
+                    if (nk_selectable_label(ctx, line, NK_TEXT_LEFT, &sel) && sel) snprintf(g.nw_detail, sizeof g.nw_detail, "%s", full);
+                    if (!has_addr || find_func_by_addr(at->valuestring) < 0) nk_widget_disable_begin(ctx);
+                    if (nk_button_label(ctx, "Go") && has_addr) {
+                        int fi = find_func_by_addr(at->valuestring);
+                        if (fi >= 0) select_function(fi);
+                    }
+                    if (!has_addr || find_func_by_addr(at->valuestring) < 0) nk_widget_disable_end(ctx);
+                    if (nk_button_label(ctx, "Delete")) {
+                        cJSON *p = cJSON_CreateObject();
+                        cJSON_AddStringToObject(p, "id", jstr_of(e, "id"));
+                        bridge_request(&g.bridge, BR_REQ_NOTE_DEL, "note_delete", p, "");
+                    }
+                }
+            } else {
+                rows = g.nw_journal ? cJSON_GetObjectItemCaseSensitive(g.nw_journal, "entries") : NULL;
+                if (!nj) {
+                    nk_layout_row_dynamic(ctx, rh * 3, 1);
+                    nk_label_wrap(ctx, "No edits yet. Renames and comments made by the AI (or by you through Jix) are listed "
+                                       "here so you can undo them.");
+                }
+                cJSON_ArrayForEach(e, rows)
+                {
+                    char full[700], fit[400];
+                    int undone = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(e, "undone")), sel = 0;
+                    const cJSON *oldv = cJSON_GetObjectItemCaseSensitive(e, "old");
+                    snprintf(full, sizeof full, "#%d %s [%s] %s %s: %s -> %s%s", (int)jnum_of(e, "id"), jstr_of(e, "time") + 11,
+                             jstr_of(e, "source"), edit_kind_label(jstr_of(e, "kind")), jstr_of(e, "address"),
+                             cJSON_IsString(oldv) ? oldv->valuestring : "(nothing)", jstr_of(e, "new"), undone ? "  (undone)" : "");
+                    fit_line(full, cols, fit, sizeof fit);
+                    nk_layout_row(ctx, NK_DYNAMIC, rh + 2, 3, ratio);
+                    if (nk_selectable_label(ctx, fit, NK_TEXT_LEFT, &sel) && sel) snprintf(g.nw_detail, sizeof g.nw_detail, "%s", full);
+                    if (undone) nk_widget_disable_begin(ctx);
+                    if (nk_button_label(ctx, "Undo")) request_undo((int)jnum_of(e, "id"));
+                    if (undone) nk_widget_disable_end(ctx);
+                    if (nk_button_label(ctx, "Go")) {
+                        int fi = find_func_by_addr(jstr_of(e, "address"));
+                        if (fi >= 0) select_function(fi);
+                    }
+                }
+            }
+            nk_group_end(ctx);
+        }
+
+        nk_layout_row_dynamic(ctx, 3 * rh, 1);
+        nk_label_wrap(ctx, g.nw_detail[0] ? g.nw_detail : "Click a row to read all of it.");
+        nk_layout_row_dynamic(ctx, rh + 4, 2);
+        if (nk_button_label(ctx, "Export report (Markdown)...")) g.ws.action = ACT_EXPORT_REPORT;
+        if (nk_button_label(ctx, "Undo the last edit")) g.ws.action = ACT_UNDO_LAST;
+        nk_layout_row_dynamic(ctx, rh, 1);
+        nk_label(ctx, g.nw_msg, NK_TEXT_LEFT);
+    }
+    nk_end(ctx);
+    if (nk_window_is_closed(ctx, "notes") || nk_window_is_hidden(ctx, "notes")) g.nw_open = 0;
+}
+
+/* The right-click menu of the function list: a small floating window (popups do not work inside scrolling lists). */
+static void draw_ctxmenu(struct nk_context *ctx, int w, int h, int row_h)
+{
+    float mw = 300, mh = 8.0f * ((float)row_h + 9) + 6, x = g.cm_x, y = g.cm_y;
+    struct nk_rect rect;
+    int ai_ok = g.agent && agent_state(g.agent) == AG_IDLE && !llm_busy(g.llm) && g.ws.program[0] && strcmp(g.ws.state, "ready") == 0;
+    if (!g.cm_open) return;
+    if (g.cm_idx < 0 || g.cm_idx >= g.nfuncs) {
+        g.cm_open = 0;
+        return;
+    }
+    if (x + mw > (float)w) x = (float)w - mw;
+    if (y + mh > (float)h) y = (float)h - mh;
+    rect = nk_rect(x, y, mw, mh);
+    if (g.cm_fresh) g.cm_fresh = 0;
+    else if (nk_input_is_mouse_pressed(&ctx->input, NK_BUTTON_LEFT) && !nk_input_is_mouse_hovering_rect(&ctx->input, rect)) {
+        g.cm_open = 0; /* a click elsewhere closes it */
+        return;
+    }
+    if (nk_begin(ctx, "ctxmenu", rect, NK_WINDOW_BORDER | NK_WINDOW_NO_SCROLLBAR)) {
+        struct { const char *label; int act, needs_ai; } items[] = {
+            {"Open", CTX_OPEN, 0},
+            {"Explain with the AI", CTX_EXPLAIN, 1},
+            {"Suggest a name (AI)", CTX_NAME, 1},
+            {"Who calls this", CTX_CALLERS, 0},
+            {"What does it call", CTX_CALLEES, 0},
+            {"Copy address", CTX_COPY, 0},
+        };
+        size_t i;
+        nk_layout_row_dynamic(ctx, (float)row_h + 2, 1);
+        nk_label_colored(ctx, g.funcs[g.cm_idx].name, NK_TEXT_LEFT, nk_rgb(150, 190, 235));
+        for (i = 0; i < sizeof items / sizeof items[0]; i++) {
+            int off = items[i].needs_ai && !ai_ok;
+            nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+            if (off) nk_widget_disable_begin(ctx);
+            if (nk_button_label(ctx, items[i].label)) {
+                g.ctx_act = items[i].act;
+                g.ctx_idx = g.cm_idx;
+                g.cm_open = 0;
+            }
+            if (off) nk_widget_disable_end(ctx);
+        }
+    }
+    nk_end(ctx);
+}
+
+static float menu_w(const struct nk_context *ctx, const char *label)
+{
+    return text_w(ctx->style.font, label, (int)strlen(label)) + 26.0f; /* follows the zoom level */
+}
+
+static void menu_item(struct nk_context *ctx, const char *label, int enabled, Action act)
+{
+    if (!enabled) nk_widget_disable_begin(ctx);
+    if (nk_menu_item_label(ctx, label, NK_TEXT_LEFT)) g.ws.action = act;
+    if (!enabled) nk_widget_disable_end(ctx);
+}
+
+static void menu_bar(struct nk_context *ctx, int row_h)
+{
+    int connected = bridge_is_connected(&g.bridge);
+    int has_root = g.ws.root[0] != '\0';
+    int has_program = g.ws.program[0] != '\0' && strcmp(g.ws.state, "loading") != 0;
+    int has_code = g.shown_code != NULL && g.orig_code != NULL;
+    int i, any_tool = 0;
+    float rh = (float)row_h;
+
+    nk_menubar_begin(ctx);
+    nk_layout_row_begin(ctx, NK_STATIC, rh, 5);
+
+    nk_layout_row_push(ctx, menu_w(ctx, "File"));
+    if (nk_menu_begin_label(ctx, "File", NK_TEXT_LEFT, nk_vec2(420, (13.0f + (g.ws.recent.n ? g.ws.recent.n + 1 : 0)) * (rh + 6) + 40))) {
+        nk_layout_row_dynamic(ctx, rh, 1);
+        menu_item(ctx, "Open Folder...    Ctrl+O", connected, ACT_OPEN_FOLDER);
+        menu_item(ctx, "Open File...", connected, ACT_OPEN_FILE);
+        menu_item(ctx, "Refresh Files    F5", has_root, ACT_REFRESH);
+        menu_item(ctx, "Close Program", has_program, ACT_CLOSE_PROGRAM);
+        menu_item(ctx, "Save Code As...    Ctrl+S", has_code, ACT_SAVE_CODE);
+        menu_item(ctx, "Save Analysis Log...", g.chat.len > 0, ACT_SAVE_LOG);
+        menu_item(ctx, "Export Report (Markdown)...", has_program, ACT_EXPORT_REPORT);
+        menu_item(ctx, "Settings...    Ctrl+,", 1, ACT_SETTINGS);
+        menu_item(ctx, "Restart Ghidra Bridge", 1, ACT_RESTART_BRIDGE);
+        menu_item(ctx, "Show Bridge Log", 1, ACT_BRIDGE_LOG);
+        if (g.ws.recent.n) {
+            nk_label(ctx, "Recent folders", NK_TEXT_LEFT);
+            for (i = 0; i < g.ws.recent.n; i++) {
+                char label[96], item[120];
+                shorten_left(g.ws.recent.paths[i], label, sizeof label, 52);
+                snprintf(item, sizeof item, "%d  %s", i + 1, label);
+                if (!connected) nk_widget_disable_begin(ctx);
+                if (nk_menu_item_label(ctx, item, NK_TEXT_LEFT)) ws_open_folder(g.ws.recent.paths[i]);
+                if (!connected) nk_widget_disable_end(ctx);
+            }
+        }
+        if (nk_menu_item_label(ctx, "Exit", NK_TEXT_LEFT)) PostMessageW(g_wnd, WM_CLOSE, 0, 0);
+        nk_menu_end(ctx);
+    }
+
+    nk_layout_row_push(ctx, menu_w(ctx, "Edit"));
+    if (nk_menu_begin_label(ctx, "Edit", NK_TEXT_LEFT, nk_vec2(380, 8.0f * (rh + 6) + 20))) {
+        nk_layout_row_dynamic(ctx, rh, 1);
+        if (!has_code) nk_widget_disable_begin(ctx);
+        if (nk_menu_item_label(ctx, "Copy Code", NK_TEXT_LEFT) && g.shown_code) copy_to_clipboard(g.shown_code);
+        if (!has_code) nk_widget_disable_end(ctx);
+        menu_item(ctx, "Find...    Ctrl+F", 1, ACT_FIND);
+        menu_item(ctx, "Find Next    F3", g.bar.text[0] != '\0', ACT_FIND_NEXT);
+        menu_item(ctx, "Find Previous    Shift+F3", g.bar.text[0] != '\0', ACT_FIND_PREV);
+        menu_item(ctx, "Go To...    Ctrl+G", 1, ACT_GOTO);
+        menu_item(ctx, "Back    Alt+Left", g.hist_pos > 0, ACT_BACK);
+        menu_item(ctx, "Forward    Alt+Right", g.hist_pos + 1 < g.hist_n, ACT_FORWARD);
+        menu_item(ctx, "Undo Last Edit (AI or yours)", has_program, ACT_UNDO_LAST);
+        nk_menu_end(ctx);
+    }
+
+    nk_layout_row_push(ctx, menu_w(ctx, "View"));
+    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 10.0f * (rh + 6) + 20))) {
+        nk_layout_row_dynamic(ctx, rh, 1);
+        if (nk_menu_item_label(ctx, "Files tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FILES;
+        if (nk_menu_item_label(ctx, "Functions tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FUNCTIONS;
+        if (nk_menu_item_label(ctx, g.ws.show_all ? "[x] Show all file types" : "[ ] Show all file types",
+                               NK_TEXT_LEFT)) {
+            g.ws.show_all = !g.ws.show_all;
+            if (g.ws.root[0]) ws_request_list();
+        }
+        if (nk_menu_item_label(ctx, g.settings.line_numbers ? "[x] Line numbers" : "[ ] Line numbers", NK_TEXT_LEFT)) {
+            g.settings.line_numbers = !g.settings.line_numbers;
+            settings_save(&g.settings, g.settings_file);
+        }
+        if (nk_menu_item_label(ctx, g.settings.highlight ? "[x] Syntax highlighting" : "[ ] Syntax highlighting",
+                               NK_TEXT_LEFT)) {
+            g.settings.highlight = !g.settings.highlight;
+            settings_save(&g.settings, g.settings_file);
+        }
+        menu_item(ctx, g.think_open ? "[x] AI thinking window" : "[ ] AI thinking window", 1, ACT_THINKING);
+        menu_item(ctx, g.nw_open ? "[x] Notes and edit history" : "[ ] Notes and edit history", 1, ACT_NOTES);
+        menu_item(ctx, "Zoom In    Ctrl+=", 1, ACT_ZOOM_IN);
+        menu_item(ctx, "Zoom Out    Ctrl+-", 1, ACT_ZOOM_OUT);
+        menu_item(ctx, "Reset Zoom    Ctrl+0", 1, ACT_ZOOM_RESET);
+        nk_menu_end(ctx);
+    }
+
+    nk_layout_row_push(ctx, menu_w(ctx, "Tools"));
+    if (nk_menu_begin_label(ctx, "Tools", NK_TEXT_LEFT, nk_vec2(380, (SETTINGS_TOOLS_MAX + 3.0f) * (rh + 6) + 20))) {
+        nk_layout_row_dynamic(ctx, rh, 1);
+        menu_item(ctx, "AI agent tools (list)", g.agent != NULL, ACT_AI_TOOLS);
+        for (i = 0; i < SETTINGS_TOOLS_MAX; i++) {
+            const ExtTool *t = &g.settings.tools[i];
+            if (!t->cmd[0]) continue;
+            any_tool = 1;
+            if (nk_menu_item_label(ctx, t->name[0] ? t->name : t->cmd, NK_TEXT_LEFT)) {
+                g.ws.action = ACT_RUN_TOOL;
+                g.ws.action_arg = i;
+            }
+        }
+        if (!any_tool) nk_label(ctx, "No external tools configured.", NK_TEXT_LEFT);
+        menu_item(ctx, "Configure tools...", 1, ACT_SETTINGS);
+        nk_menu_end(ctx);
+    }
+
+    nk_layout_row_push(ctx, menu_w(ctx, "Help"));
+    if (nk_menu_begin_label(ctx, "Help", NK_TEXT_LEFT, nk_vec2(300, 2.0f * (rh + 6) + 20))) {
+        nk_layout_row_dynamic(ctx, rh, 1);
+        menu_item(ctx, "Keyboard Shortcuts", 1, ACT_SHORTCUTS);
+        nk_menu_end(ctx);
+    }
+    nk_layout_row_end(ctx);
+    nk_menubar_end(ctx);
+}
+
+static void draw_ui(struct nk_context *ctx, int w, int h, int row_h)
+{
+    char status[400];
+    if (nk_begin(ctx, "root", nk_rect(0, 0, (float)w, (float)h), NK_WINDOW_NO_SCROLLBAR | NK_WINDOW_BACKGROUND)) {
+        struct nk_rect r = nk_window_get_content_region(ctx);
+        float gh = r.h - (float)row_h - 22.0f - ((float)row_h + 12.0f); /* status row + menu bar */
+
+        menu_bar(ctx, row_h);
+        nk_layout_row_begin(ctx, NK_DYNAMIC, gh, 3);
+        nk_layout_row_push(ctx, 0.22f);
+        if (nk_group_begin_titled(ctx, "g_funcs", "Workspace", NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+            pane_left(ctx, row_h);
+            nk_group_end(ctx);
+        }
+        nk_layout_row_push(ctx, 0.44f);
+        if (nk_group_begin_titled(ctx, "g_code", "Decompiled pseudocode", NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+            pane_code(ctx, row_h);
+            nk_group_end(ctx);
+        }
+        nk_layout_row_push(ctx, 0.34f);
+        if (nk_group_begin_titled(ctx, "g_llm", "Local LLM analysis", NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
+            pane_llm(ctx, row_h);
+            nk_group_end(ctx);
+        }
+        nk_layout_row_end(ctx);
+
+        snprintf(status, sizeof status, "Ghidra: %s | %s: %s | %s", bridge_is_connected(&g.bridge) ? "connected" : bp_running(&g.bp) ? "starting..." : "offline",
+                 llm_provider_name(g.settings.llm.provider), g.model, g.status);
+        nk_layout_row_dynamic(ctx, (float)row_h, 1);
+        nk_label(ctx, status, NK_TEXT_LEFT);
+    }
+    nk_end(ctx);
+}
+
+/* ---- window / entry ----------------------------------------------------- */
+
+static LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
+{
+    if (msg == WM_DESTROY) {
+        PostQuitMessage(0);
+        return 0;
+    }
+    if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lp & (1 << 30))) { /* shortcuts; ignore auto-repeat */
+        int ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = (lp & (1 << 29)) != 0;
+        Action a = ACT_NONE;
+        if (ctrl && !alt) {
+            switch (wp) {
+            case 'O': a = bridge_is_connected(&g.bridge) ? ACT_OPEN_FOLDER : ACT_NONE; break;
+            case 'S': a = ACT_SAVE_CODE; break;
+            case 'F': a = ACT_FIND; break;
+            case 'G': a = ACT_GOTO; break;
+            case '0':
+            case VK_NUMPAD0: a = ACT_ZOOM_RESET; break;
+            case VK_OEM_PLUS:
+            case VK_ADD: a = ACT_ZOOM_IN; break;
+            case VK_OEM_MINUS:
+            case VK_SUBTRACT: a = ACT_ZOOM_OUT; break;
+            case VK_OEM_COMMA: a = ACT_SETTINGS; break;
+            default: break;
+            }
+        } else if (alt && wp == VK_LEFT) {
+            a = ACT_BACK;
+        } else if (alt && wp == VK_RIGHT) {
+            a = ACT_FORWARD;
+        } else if (wp == VK_F5) {
+            a = ACT_REFRESH;
+        } else if (wp == VK_F3) {
+            a = shift ? ACT_FIND_PREV : ACT_FIND_NEXT;
+        } else if (wp == VK_ESCAPE && (g.sui.open || g.bar.mode != BAR_NONE)) {
+            a = ACT_ESCAPE;
+        }
+        if (a != ACT_NONE) {
+            g.ws.action = a;
+            return 0;
+        }
+    }
+    if (msg == WM_MOUSEWHEEL && (GET_KEYSTATE_WPARAM(wp) & MK_CONTROL)) { /* Ctrl+wheel zooms */
+        g.ws.action = GET_WHEEL_DELTA_WPARAM(wp) > 0 ? ACT_ZOOM_IN : ACT_ZOOM_OUT;
+        return 0;
+    }
+    if (nk_gdi_handle_event(wnd, msg, wp, lp)) return 0;
+    return DefWindowProcW(wnd, msg, wp, lp);
+}
+
+static void usage(void)
+{
+    MessageBoxA(NULL,
+                "jix [options]   (options override the saved settings for this run)\n"
+                "  --bridge-host H --bridge-port P   Ghidra bridge (default 127.0.0.1:9876)\n"
+                "  --provider ollama|lmstudio|custom model server type (default ollama)\n"
+                "  --llm-host H --llm-port P         model server (defaults: Ollama 11434, LM Studio 1234)\n"
+                "  --model NAME                      model id\n"
+                "  --ctx N                           context tokens (default 8192)\n"
+                "  --think 0|1                       send Ollama 'think' flag (default: unset)\n"
+                "  --trace FILE                      append MCP tools/call JSON-RPC lines to FILE\n"
+                "  --workspace DIR                   open this folder on connect (default: last used)\n"
+                "Settings can also be changed in File > Settings. Only loopback hosts are accepted.",
+                "Jix", MB_OK);
+}
+
+/* Last resort: record where Jix crashed (the bridge dies with it via its job object). */
+static LONG WINAPI crash_filter(EXCEPTION_POINTERS *ep)
+{
+    char path[MAX_PATH + 32];
+    void *frames[24];
+    unsigned char *base = (unsigned char *)GetModuleHandleA(NULL);
+    FILE *f;
+    snprintf(path, sizeof path, "%s\\crash.log", g.data_dir);
+    f = fopen(path, "a");
+    if (f) {
+        int n = (int)CaptureStackBackTrace(0, 24, frames, NULL), i;
+        fprintf(f, "jix crashed: exception 0x%08lx at %p (module base %p, offset 0x%lx)\n",
+                (unsigned long)ep->ExceptionRecord->ExceptionCode, ep->ExceptionRecord->ExceptionAddress, (void *)base,
+                (unsigned long)((unsigned char *)ep->ExceptionRecord->ExceptionAddress - base));
+        for (i = 0; i < n; i++) fprintf(f, "  #%d %p (+0x%lx)\n", i, frames[i], (unsigned long)((unsigned char *)frames[i] - base));
+        fclose(f);
+    }
+    {
+        char msg[MAX_PATH + 120];
+        snprintf(msg, sizeof msg, "Jix crashed (exception 0x%08lx). Details were written to:\n%s",
+                 (unsigned long)ep->ExceptionRecord->ExceptionCode, path);
+        MessageBoxA(NULL, msg, "Jix", MB_OK | MB_ICONERROR);
+    }
+    return EXCEPTION_EXECUTE_HANDLER;
+}
+
+int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
+{
+    int i, running = 1, redraw = 2, open_settings = 0;
+    WNDCLASSW wc;
+    RECT rc = {0, 0, 1500, 900};
+    DWORD style = WS_OVERLAPPEDWINDOW, exstyle = WS_EX_APPWINDOW;
+    HDC dc;
+    HDC screen;
+    struct nk_context *ctx;
+    Settings *st = &g.settings;
+    char verr[240];
+    int argc = __argc;
+    char **argv = __argv;
+    (void)prev;
+    (void)cmd;
+    (void)show;
+
+    /* saved settings first, then command-line options on top */
+    {
+        const char *appdata = getenv("APPDATA");
+        if (appdata && *appdata) {
+            char dir[MAX_PATH];
+            snprintf(dir, sizeof dir, "%s\\Jix", appdata);
+            CreateDirectoryA(dir, NULL);
+            snprintf(g.data_dir, sizeof g.data_dir, "%s", dir);
+            snprintf(g.ws.recent_file, sizeof g.ws.recent_file, "%s\\recent.txt", dir);
+            snprintf(g.settings_file, sizeof g.settings_file, "%s\\settings.json", dir);
+        } else {
+            snprintf(g.data_dir, sizeof g.data_dir, ".");
+            snprintf(g.ws.recent_file, sizeof g.ws.recent_file, "jix_recent.txt");
+            snprintf(g.settings_file, sizeof g.settings_file, "jix_settings.json");
+        }
+        recent_load(&g.ws.recent, g.ws.recent_file);
+    }
+    {
+        char exe[MAX_PATH], *slash;
+        GetModuleFileNameA(NULL, exe, sizeof exe);
+        slash = strrchr(exe, '\\');
+        if (slash) *slash = '\0';
+        snprintf(g.exe_dir, sizeof g.exe_dir, "%s", exe);
+    }
+    SetUnhandledExceptionFilter(crash_filter);
+    if (settings_load(st, g.settings_file) < 0) {
+        set_status("Could not read %s; using defaults.", g.settings_file);
+    }
+    for (i = 1; i < argc; i++) {
+        const char *a = argv[i], *v = (i + 1 < argc) ? argv[i + 1] : NULL;
+        if (!strcmp(a, "--bridge-host") && v) snprintf(st->bridge_host, sizeof st->bridge_host, "%s", argv[++i]);
+        else if (!strcmp(a, "--bridge-port") && v) st->bridge_port = atoi(argv[++i]);
+        else if (!strcmp(a, "--provider") && v) {
+            LlmProvider p = !strcmp(v, "lmstudio") ? LLM_PROVIDER_LMSTUDIO
+                            : !strcmp(v, "custom") ? LLM_PROVIDER_CUSTOM : LLM_PROVIDER_OLLAMA;
+            llm_config_set_provider(&st->llm, p);
+            i++;
+        }
+        else if (!strcmp(a, "--llm-host") && v) snprintf(st->llm.host, sizeof st->llm.host, "%s", argv[++i]);
+        else if (!strcmp(a, "--llm-port") && v) st->llm.port = atoi(argv[++i]);
+        else if (!strcmp(a, "--model") && v) snprintf(st->llm.model, sizeof st->llm.model, "%s", argv[++i]);
+        else if (!strcmp(a, "--ctx") && v) st->llm.num_ctx = atoi(argv[++i]);
+        else if (!strcmp(a, "--think") && v) st->llm.think = atoi(argv[++i]) ? 1 : 0;
+        else if (!strcmp(a, "--trace") && v) g.trace = fopen(argv[++i], "ab");
+        else if (!strcmp(a, "--workspace") && v) snprintf(g.ws.start_folder, sizeof g.ws.start_folder, "%s", argv[++i]);
+        else {
+            usage();
+            return 2;
+        }
+    }
+    if (st->llm.num_ctx < 1024) st->llm.num_ctx = 1024;
+    if (settings_validate(st, verr, sizeof verr) < 0) { /* e.g. a hand-edited non-loopback host */
+        set_status("Settings problem: %s", verr);
+        open_settings = 1;
+    }
+
+    if (nb_net_init() != 0) {
+        MessageBoxA(NULL, "Winsock initialisation failed.", "Jix", MB_ICONERROR);
+        return 1;
+    }
+    OleInitialize(NULL); /* the folder picker's modern dialog style needs COM */
+    g.start_ms = nb_now_ms();
+    bridge_init(&g.bridge, st->bridge_host, st->bridge_port);
+    g.llm = llm_create(&st->llm);
+    {
+        AgentHost ah;
+        memset(&ah, 0, sizeof ah);
+        ah.log = ag_log;
+        ah.thinking = ag_thinking_cb;
+        ah.exec = ag_exec;
+        ah.approve = ag_approve_cb;
+        ah.changed = ag_changed_cb;
+        ah.finished = ag_finished_cb;
+        g.agent = agent_create(g.llm, &ah);
+        agent_set_options(g.agent, st->agent_auto_approve, st->agent_max_steps);
+        agent_set_auto_safe(g.agent, st->agent_auto_safe);
+        agent_set_compaction(g.agent, st->agent_compact);
+        g.rllm = llm_create(&st->llm);
+        reasoner_sync();
+    }
+    g.history = cJSON_CreateArray();
+    g.selected = -1;
+    g.hist_pos = -1;
+    g.bar.cur_row = g.bar.goto_row = g.bar.scroll_to_row = -1;
+    snprintf(g.model, sizeof g.model, "%s", st->llm.model);
+    show_code("Select a function from the list.", VIEW_ORIGINAL);
+    tv_appendf(&g.chat, "Offline analysis. The model runs locally via %s at %s:%d.\n"
+                        "Pick a function, then use Refactor / Overflows, or ask a question.\n"
+                        "File > Settings changes the model server (Ollama, LM Studio or another local server).\n"
+                        "Tick Agent mode to let the AI explore and annotate the open program by itself (you approve every edit).\n\n",
+               llm_provider_name(st->llm.provider), st->llm.host, st->llm.port);
+    if (!g.status[0]) set_status("Connecting to the Ghidra bridge at %s:%d ...", st->bridge_host, st->bridge_port);
+
+    SetProcessDPIAware();
+    screen = GetDC(NULL);
+    g_dpi = GetDeviceCaps(screen, LOGPIXELSY);
+    ReleaseDC(NULL, screen);
+    rc.right = rc.right * g_dpi / 96;
+    rc.bottom = rc.bottom * g_dpi / 96;
+
+    memset(&wc, 0, sizeof wc);
+    wc.style = CS_DBLCLKS;
+    wc.lpfnWndProc = wnd_proc;
+    wc.hInstance = inst;
+    wc.hIcon = LoadIcon(NULL, IDI_APPLICATION);
+    wc.hCursor = LoadCursor(NULL, IDC_ARROW);
+    wc.lpszClassName = L"JixWindow";
+    RegisterClassW(&wc);
+    AdjustWindowRectEx(&rc, style, FALSE, exstyle);
+    g_wnd = CreateWindowExW(exstyle, wc.lpszClassName, L"Jix - offline binary analysis",
+                            style | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, rc.right - rc.left,
+                            rc.bottom - rc.top, NULL, NULL, inst, NULL);
+    dc = GetDC(g_wnd);
+    GetClientRect(g_wnd, &rc);
+
+    g.zoom_applied = st->zoom_pct;
+    g_font = nk_gdifont_create("Consolas", 15 * g_dpi * st->zoom_pct / (96 * 100));
+    ctx = nk_gdi_init(g_font, dc, (unsigned)rc.right, (unsigned)rc.bottom);
+    g_ctx = ctx;
+    if (open_settings) sui_open();
+
+    while (running) {
+        MSG msg;
+        int had_msg = 0, net;
+        int busy = llm_busy(g.llm) || (g.rllm && llm_busy(g.rllm));
+
+        MsgWaitForMultipleObjects(0, NULL, FALSE, busy || g.decompiling ? 16 : 40, QS_ALLINPUT);
+        nk_input_begin(ctx);
+        while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) running = 0;
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+            had_msg = 1;
+        }
+        nk_input_end(ctx);
+        if (!running) break;
+
+        net = pump_network();
+        bridge_keepalive(&g.bridge, 60000u); /* the bridge drops a connection that is silent for 5 minutes */
+        ws_tick();
+        if (bridge_supervise()) redraw = 2;
+        if (g.ag_answer) {
+            ag_process_answer();
+            redraw = 2;
+        }
+        if (g.ctx_act) {
+            ctx_process();
+            redraw = 2;
+        }
+        if (g.nw_open && g.agent && agent_state(g.agent) != AG_IDLE && nb_now_ms() >= g.nw_next_ms + 1500u) g.nw_stale = 1; /* live while the AI works */
+        if (had_msg || net) redraw = 2;
+        if (redraw > 0 || busy || g.probe_bridge.state == PROBE_RUNNING || g.probe_model.state == PROBE_RUNNING) {
+            int row_h = (int)ctx->style.font->height + 4;
+            GetClientRect(g_wnd, &rc);
+            if (rc.right > 0 && rc.bottom > 0) {
+                draw_ui(ctx, rc.right, rc.bottom, row_h);
+                draw_think(ctx, rc.right, rc.bottom, row_h);
+                draw_notes(ctx, rc.right, rc.bottom, row_h);
+                draw_ctxmenu(ctx, rc.right, rc.bottom, row_h);
+                draw_settings(ctx, rc.right, rc.bottom, row_h);
+                nk_gdi_render(nk_rgb(30, 30, 30));
+            }
+            if (redraw > 0) redraw--;
+        }
+        if (g.ws.action != ACT_NONE) {
+            run_action(ctx);
+            redraw = 2;
+        }
+    }
+
+    agent_destroy(g.agent);
+    bp_stop(&g.bp); /* a bridge started by Jix goes away with it */
+    bridge_shutdown(&g.bridge);
+    llm_destroy(g.rllm);
+    llm_destroy(g.llm);
+    tv_free(&g.think);
+    cJSON_Delete(g.nw_notes);
+    cJSON_Delete(g.nw_journal);
+    free(g.report_text);
+    nb_net_shutdown();
+    if (g.trace) fclose(g.trace);
+    nk_gdifont_del(g_font);
+    nk_gdi_shutdown();
+    ReleaseDC(g_wnd, dc);
+    UnregisterClassW(wc.lpszClassName, wc.hInstance);
+    OleUninitialize();
+    return 0;
+}

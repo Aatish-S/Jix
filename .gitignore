@@ -1,0 +1,10 @@
+__pycache__/
+*.pyc
+.ghidra_projects/
+.venv/
+*.dll
+*.exe
+*.gpr
+*.rep/
+build/
+*.whl
