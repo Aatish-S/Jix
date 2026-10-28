@@ -62,7 +62,41 @@ edits live in the Ghidra project.
 Always available: `open_program`, `program_status`, `list_programs`, `get_program_info`, `list_functions`,
 `analyze_function`, `get_function_code`, `get_callers`, `get_callees`, `get_xrefs`, `search_strings`, `list_imports`,
 `list_exports`, `read_bytes`, `get_disassembly`, `get_notes`, `list_edits`, `get_report`, `save_note`, `delete_note`.
-With `--edits safe`: `set_comment`, `rename_function`, `undo_edit`. With `--edits all`: also `rename_variable`.
+With `--edits safe`: `set_comment`, `rename_function`, `set_function_signature`, `create_struct`, `undo_edit`. With `--edits all`:
+also `rename_variable` and `retype_variable`.
+
+### Cross-function questions, scans and program facts
+
+All read-only, always available. They answer in one call what would otherwise take dozens of `get_callers` / `analyze_function`
+round trips, and the scans give the same answer every time (no model involved).
+
+| Tool | Question it answers |
+|---|---|
+| `find_call_paths(source, target)` | Can this function reach that function, or an imported one such as `CreateFileW` or `recv`? Returns the shortest chain(s). Search runs backwards from the target, so imports work. |
+| `get_call_tree(function, direction, depth)` | What is this built from (`callees`), or who depends on it (`callers`)? Indented tree; repeats shown once, recursion marked. |
+| `reachable_imports(function)` | Everything a function can end up calling in the way of library functions, grouped by kind (file, registry, network, process, memory, crypto, library, service/driver, anti-debug, printing, com/rpc, string) with the chain that leads to each. |
+| `scan_dangerous_calls(category, filter)` | Every call to a risky API (unbounded copies, `sprintf`-family, sized copies, `printf` with a variable format, allocation arithmetic, `system`/`CreateProcess`, `LoadLibrary` ...), with the decompiled call line and a 0-3 risk from its arguments. A reading list, not a verdict. |
+| `search_code(query)` | Which functions contain this text in their decompiled code (`*` = anything)? Decompiles as it goes, so big programs are searched in slices (`start` continues). |
+| `find_constants(value \| preset)` | Where is this number used as an instruction operand? Presets `crypto`, `hash`, `prng` look for MD5/SHA/AES/TEA/ChaCha/CRC/FNV/Mersenne-Twister constants. |
+| `find_bytes(pattern \| preset)` | Where does this byte pattern occur in memory (`de ad ?? ef`)? Preset `crypto` finds the AES S-box, SHA-256/MD5/CRC-32 tables and similar; hits show their reference count. |
+| `get_memory_map` | Sections with permissions and entropy; warns about writable+executable blocks and packed-looking data. |
+| `get_pe_info` | PE headers: DLL/EXE, machine, subsystem, ASLR/DEP/CFG, sections, directories, version strings (company, product, original file name), PDB path, signed/.NET, packer-style warnings. |
+| `get_type(name)` | Layout of a structure, an enum's values, a typedef's target. |
+
+Call-graph tools follow **direct calls only**: calls through function pointers, vtables and callbacks are not visible, and the
+answers say so. Stub functions that only jump to another function (typical import thunks) are transparent. Every scan has a time
+budget and says when it stopped early and how to continue.
+
+### Fixing types (edits)
+
+| Tool | Level | Notes |
+|---|---|---|
+| `set_function_signature(function, signature)` | `safe` for a function whose signature is still automatic; replacing a hand-set one needs `all` | `'int __stdcall name(void *ctx, char *buf, uint len)'`. The name in the prototype is ignored (use `rename_function`). Types: C built-ins, Windows names (`DWORD`, `HANDLE`, `LPCSTR` ...) and existing types. |
+| `create_struct(name, fields)` | `safe` (refuses an existing name) | `'uint magic; ushort version; @0x10 char name[32]; void *next'`: packed, `@offset` to place, `[N]` for arrays. |
+| `retype_variable(function, variable, type)` | `all` | `'MyStruct *'`, `'char *'`. The new type must have the same size as the old one. |
+
+All three are journaled and undone with `undo_edit`. Undo refuses when the thing was changed again since (a signature or variable
+type that no longer matches, a structure whose layout changed).
 
 Typical flow for a model: `program_status` -> `list_programs` -> `open_program` -> `list_imports` / `search_strings` /
 `list_functions` -> `analyze_function` -> `get_callers` -> `save_note`. Lists are paged (`offset`), long code is paged

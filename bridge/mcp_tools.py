@@ -11,6 +11,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from . import triage as T
+
 MAX_TEXT = 40000  # characters in one tool result
 
 READ, NOTES, EDIT_SAFE, EDIT_ALL = "read", "notes", "edit-safe", "edit-all"
@@ -359,6 +361,223 @@ def r_status(r: dict) -> str:
     return "\n".join(parts) + "\n"
 
 
+# ---- deeper analysis ---------------------------------------------------------------------------------------------------
+
+DIRECT_ONLY = "(only direct calls are followed; calls through function pointers, vtables or callbacks are not visible)"
+
+
+def _node(n: dict) -> str:
+    if n.get("external"):
+        lib = n.get("library")
+        return f"{clean(n.get('name'), 100)} [import{' from ' + clean(lib, 40) if lib else ''}]"
+    return f"{qualified(n)} {n.get('address')}"
+
+
+def _hop(n: dict) -> str:
+    return f"{clean(n.get('name'), 60)} [import]" if n.get("external") else f"{qualified(n, 60)} ({n.get('address')})"
+
+
+def _why_stopped(r: dict) -> str:
+    return f" The search stopped early ({r['reason']}), so more may exist." if r.get("reason") else ""
+
+
+def r_call_paths(r: dict) -> str:
+    paths = r.get("paths", [])
+    head = f"Call paths from {_node(r['source'])} to {_node(r['target'])}"
+    if not paths:
+        tail = (f"No path of up to {r['max_depth']} calls was found (searched {r.get('explored', 0)} functions)."
+                f"{_why_stopped(r)} {DIRECT_ONLY}")
+        return head + "\n" + tail + "\n"
+    out = [head, f"{len(paths)} shortest path{'s' if len(paths) != 1 else ''}, {len(paths[0]) - 1} call{'s' if len(paths[0]) != 2 else ''} each "
+                 f"(searched {r.get('explored', 0)} functions):"]
+    for i, p in enumerate(paths, 1):
+        out.append(f"{i}. " + " -> ".join(_hop(x) for x in p))
+    if r.get("truncated"):
+        out.append(f"(more paths may exist.{_why_stopped(r)})")
+    out.append(DIRECT_ONLY)
+    return "\n".join(out) + "\n"
+
+
+def r_call_tree(r: dict) -> str:
+    lines = r.get("lines", [])
+    out = [f"{r.get('direction')} of {_node(r['root'])}, {r.get('depth')} level{'s' if r.get('depth') != 1 else ''} deep:"]
+    for ln in lines:
+        text = "  " * int(ln.get("level", 0)) + _node(ln["node"])
+        if ln.get("flag") == "seen":
+            text += "  (shown above)"
+        elif ln.get("flag") == "cycle":
+            text += "  (recursion)"
+        elif ln.get("hidden"):
+            text += f"  ... {ln['hidden']} more {r.get('direction')} not shown (depth limit)"
+        out.append(text)
+    if r.get("truncated"):
+        out.append(f"[stopped: {r.get('reason')}; ask for a smaller depth or a more specific function]")
+    out.append(DIRECT_ONLY)
+    return "\n".join(out) + "\n"
+
+
+def r_reachable_imports(r: dict) -> str:
+    rows, total, offset = r.get("imports", []), int(r.get("total", 0)), int(r.get("offset", 0))
+    counts = ", ".join(f"{c} {n}" for c, n in sorted(r.get("counts", {}).items(), key=lambda kv: -kv[1]))
+    out = [f"{total} library functions reachable from {_node(r['root'])} (searched {r.get('functions_explored', 0)} functions"
+           f"{'; stopped early: ' + r['reason'] if r.get('reason') else ''}){': ' + counts if counts else ''}"]
+    cat = None
+    for x in rows:
+        if x["category"] != cat:
+            cat = x["category"]
+            out.append(f"[{cat}]")
+        via = " -> ".join(clean(v.get("name"), 40) for v in x.get("via", [])[-4:])
+        out.append(f"  {clean(x['name'], 80)}" + (f" ({clean(x['library'], 30)})" if x.get("library") else "") + f"  depth {x['depth']}  via {via}")
+    return "\n".join(out) + "\n" + page_hint(offset, len(rows), total) + DIRECT_ONLY + "\n"
+
+
+def r_dangerous(r: dict) -> str:
+    rows, total, offset = r.get("rows", []), int(r.get("total", 0)), int(r.get("offset", 0))
+    apis = ", ".join(f"{clean(a, 24)} {n}" for a, n in sorted(r.get("apis", {}).items(), key=lambda kv: -kv[1])[:12])
+    out = [f"{total} risky call group{'s' if total != 1 else ''} (one per API per calling function; highest risk first)"
+           f"{': ' + apis if apis else ''}. Risk is 0-3 and a heuristic: it points at code worth reading, it is not a verdict."]
+    for g in rows:
+        fn = g["function"]
+        out.append(f"[risk {g['risk']}] {clean(g['api'], 60)} ({g['category']}) in {qualified(fn)} {fn.get('address')}; "
+                   f"{len(g['sites'])} call site{'s' if len(g['sites']) != 1 else ''}: {', '.join(g['sites'][:4])}{', ...' if len(g['sites']) > 4 else ''}")
+        for c in g.get("calls", [])[:4]:
+            out.append(f"    line {c['line']}: {clean(c['text'], 160)}")
+            out.append(f"      -> {clean(c['why'], 160)}")
+        if not g.get("assessed"):
+            out.append(f"    {clean(g['note'], 120)} (not decompiled: raise max_decompile or use analyze_function)")
+        elif not g.get("calls"):
+            out.append(f"    {clean(g['note'], 200)}")
+    return "\n".join(out) + "\n" + page_hint(offset, len(rows), total)
+
+
+def r_search_code(r: dict) -> str:
+    matches = r.get("matches", [])
+    out = [f"{len(matches)} function{'s' if len(matches) != 1 else ''} with code matching {r.get('query')!r} (looked at {r.get('scanned', 0)} of "
+           f"{r.get('total_candidates', 0)} candidates from #{r.get('start', 0)}"
+           f"{'; ' + str(r['skipped']) + ' could not be decompiled' if r.get('skipped') else ''}):"]
+    for m in matches:
+        f = m["function"]
+        out.append(f"{qualified(f)} {f.get('address')} ({int(f.get('size', 0))} bytes)")
+        out += [f"    line {h['line']}: {clean(h['text'], 160)}" for h in m["hits"]]
+    if r.get("next_start") is not None:
+        out.append(f"[not everything was searched: call again with start={r['next_start']} to continue]")
+    else:
+        out.append("[all candidate functions were searched]")
+    return "\n".join(out) + "\n"
+
+
+def r_constants(r: dict) -> str:
+    rows = r.get("matches", [])
+    what = f"preset {r['preset']}" if r.get("preset") else ", ".join(r.get("wanted", []))
+    out = [f"{len(rows)} use{'s' if len(rows) != 1 else ''} of {what} as an instruction operand (checked {r.get('scanned', 0)} instructions"
+           f"{' of ' + clean(r['scope'], 60) if r.get('scope') else ''}):"]
+    for m in rows:
+        fn = m.get("function")
+        out.append(f"{m['address']} {clean(m['label'], 50)}: {clean(m['text'], 80)}" + (f"   in {qualified(fn)} {fn.get('address')}" if fn else ""))
+    if r.get("next_start"):
+        out.append(f"[not everything was searched: call again with start={r['next_start']} to continue]")
+    return "\n".join(out) + "\n"
+
+
+def r_bytes(r: dict) -> str:
+    rows = r.get("matches", [])
+    out = [f"{len(rows)} match{'es' if len(rows) != 1 else ''} for {('preset ' + r['preset']) if r.get('preset') else clean(r.get('pattern'), 80)}:"]
+    for m in rows:
+        where = f"in {clean(m['function'], 60)}" if m.get("function") else f"in block {clean(m['block'], 30)}"
+        sym = f" ({clean(m['symbol'], 60)})" if m.get("symbol") else ""
+        refs = f", {m['references']} reference{'s' if m['references'] != 1 else ''}" if m.get("references") else ""
+        out.append(f"{m['address']} {clean(m['label'], 40)} {where}{sym}{refs}")
+    if not r.get("complete", True):
+        out.append("[stopped before searching everything: lower the number of matches wanted or search a more specific pattern]")
+    if any(m.get("references") for m in rows):
+        out.append("(use get_xrefs on an address to see the code that uses it)")
+    return "\n".join(out) + "\n"
+
+
+def r_memory_map(r: dict) -> str:
+    out = [f"{len(r.get('blocks', []))} memory blocks (image base {r.get('image_base')}):"]
+    for b in r.get("blocks", []):
+        perms = ("r" if b["read"] else "-") + ("w" if b["write"] else "-") + ("x" if b["execute"] else "-")
+        extra = []
+        if not b["initialized"]:
+            extra.append("uninitialised")
+        if b["overlay"]:
+            extra.append("overlay")
+        if "entropy" in b:
+            extra.append(f"entropy {b['entropy']}")
+        out.append(f"{b['start']}-{b['end']} {perms} {int(b['size']):>9} bytes  {clean(b['name'], 40)}" + (f"  ({', '.join(extra)})" if extra else ""))
+    out += [f"warning: {clean(w, 160)}" for w in r.get("warnings", [])]
+    return "\n".join(out) + "\n"
+
+
+def r_pe_info(r: dict) -> str:
+    kind = "DLL" if r.get("is_dll") else ("executable" if r.get("is_executable") else "image")
+    out = [f"{r.get('format')} {kind} for {r.get('machine')}, subsystem {r.get('subsystem', '?')}"
+           + (f", linker {r['linker_version']}" if r.get("linker_version") else "")]
+    if r.get("timestamp_utc"):
+        out.append(f"Built (header timestamp): {r['timestamp_utc']} UTC (can be faked or zeroed by reproducible builds)")
+    if r.get("entry_rva") is not None:
+        out.append(f"Image base in Ghidra {r.get('image_base_in_ghidra')}, entry point RVA {r['entry_rva']:#x}, size of image {r.get('image_size', 0):#x}")
+    if r.get("export_name"):
+        out.append(f"Export name: {clean(r['export_name'], 80)}")
+    if r.get("pdb_path"):
+        out.append(f"PDB path: {clean(r['pdb_path'], 200)}")
+    v = r.get("version_info")
+    if v:
+        if v.get("file_version"):
+            out.append(f"File version: {v['file_version']}")
+        for k, val in v.get("strings", {}).items():
+            out.append(f"  {k}: {clean(val, 120)}")
+    if r.get("dll_characteristics"):
+        out.append("Protections/flags: " + ", ".join(r["dll_characteristics"]))
+    flags = [n for n, on in (("signed (has a certificate)", r.get("is_signed")), (".NET (CLR header)", r.get("is_dotnet")),
+                             ("has a TLS directory (check for TLS callbacks)", r.get("has_tls_callbacks_directory"))) if on]
+    if flags:
+        out.append("Also: " + ", ".join(flags))
+    out.append("Sections:")
+    for sec in r.get("sections", []):
+        perms = ("r" if sec["read"] else "-") + ("w" if sec["write"] else "-") + ("x" if sec["execute"] else "-")
+        out.append(f"  {clean(sec['name'], 12):<10} rva {sec['rva']:#010x}  virtual {sec['virtual_size']:#x}  raw {sec['raw_size']:#x}  {perms}")
+    if r.get("directories"):
+        out.append("Directories: " + ", ".join(f"{d['name']} ({d['size']:#x})" for d in r["directories"]))
+    out += [f"warning: {clean(w, 200)}" for w in r.get("warnings", [])]
+    return "\n".join(out) + "\n"
+
+
+def r_type(r: dict) -> str:
+    out = [f"{r.get('kind')} {clean(r.get('name'), 80)} ({clean(r.get('path'), 80)}), {r.get('size')} bytes"]
+    if r.get("kind") in ("struct", "union"):
+        for f in r.get("fields", []):
+            out.append(f"  +{int(f['offset']):#06x} {clean(f['type'], 60)} {clean(f['name'], 60) if f.get('name') else '(undefined)'}  [{f['length']}]")
+        if not r.get("fields"):
+            out.append("  (no fields defined)")
+    elif r.get("kind") == "enum":
+        out += [f"  {clean(v['name'], 60)} = {v['value']:#x}" for v in r.get("values", [])]
+    elif r.get("kind") == "typedef":
+        out.append(f"  is {clean(r.get('target'), 80)}")
+    return "\n".join(out) + "\n"
+
+
+def r_set_signature(r: dict) -> str:
+    text = (f"Changed the signature of the function at {r.get('address')}.\n  was: {clean(r.get('old'), 300)}\n  now: {clean(r.get('new'), 300)}\n"
+            f"Edit #{r.get('journal_id')}; undo_edit reverts it. Call get_function_code again to see the effect.")
+    if r.get("name_ignored"):
+        text += f"\n(The name in your prototype was ignored; the function is still called {clean(r.get('name'), 100)}. Use rename_function to rename it.)"
+    return text + _unsaved(r)
+
+
+def r_retype(r: dict) -> str:
+    return (f"Retyped variable {clean(r.get('variable'), 100)} in {clean(r.get('function'), 100)}: {clean(r.get('old_type'), 80)} -> "
+            f"{clean(r.get('new_type'), 80)}. Edit #{r.get('journal_id')}; call get_function_code again to see it." + _unsaved(r))
+
+
+def r_create_struct(r: dict) -> str:
+    out = [f"Created structure {clean(r.get('name'), 100)} ({r.get('size')} bytes). Edit #{r.get('journal_id')}; undo_edit removes it."]
+    out += [f"  +{f['offset']} {clean(f['type'], 60)} {clean(f['name'], 60)}  [{f['length']}]" for f in r.get("fields", [])]
+    out.append("Use retype_variable (type 'Name *') to apply it to a variable.")
+    return "\n".join(out) + _unsaved(r) + "\n"
+
+
 # ---- the catalog -------------------------------------------------------------------------------------------------
 
 FN = "function address (0x...), or its name: Class::method for a method; if two functions share a name, use the address"
@@ -425,6 +644,86 @@ def build_tools() -> list[Tool]:
         t("get_disassembly", "Disassemble instructions starting at an address.",
           [P("address", "string", "address (0x...) or function name", required=True, max_len=128),
            P("count", "integer", "instructions (default 20, max 80)", lo=1, hi=80, default=20)], READ, "disassemble", r_disassembly, "Disassemble"),
+        # -- call graph: questions that need more than one hop
+        t("find_call_paths",
+          "Shortest chain(s) of calls from one function to another function or to an imported library function (e.g. from an exported "
+          "entry point to CreateFileW or recv). Answers 'can this input handler reach that dangerous call, and through what?'.",
+          [P("source", "string", FN, required=True, max_len=128),
+           P("target", "string", "function (address or name) or imported function name, e.g. CreateFileW", required=True, max_len=128),
+           P("max_depth", "integer", "longest chain to look for, in calls (default 8)", lo=1, hi=30, default=8),
+           P("max_paths", "integer", "how many shortest paths to return (default 3)", lo=1, hi=10, default=3)],
+          READ, "call_paths", r_call_paths, "Find call paths"),
+        t("get_call_tree",
+          "The functions a function calls (or that call it), several levels deep, as an indented tree. A quick map of what a function "
+          "is built from or who depends on it; repeated functions are shown once.",
+          [P("function", "string", FN, required=True, max_len=128),
+           P("direction", "string", "callees (default) = what it calls, callers = who calls it", enum=("callees", "callers")),
+           P("depth", "integer", "levels to show (default 3)", lo=1, hi=10, default=3),
+           P("max_nodes", "integer", "most lines to return (default 80)", lo=5, hi=600, default=80)],
+          READ, "call_tree", r_call_tree, "Call tree"),
+        t("reachable_imports",
+          "Every library function a function can end up calling, however deep, grouped by kind (file, network, registry, crypto, process, "
+          "printing ...) with the chain that leads to each. The fastest way to learn what an entry point or handler can do.",
+          [P("function", "string", FN, required=True, max_len=128),
+           P("category", "string", "only this kind: " + ", ".join(T.CATEGORY_NAMES), enum=T.CATEGORY_NAMES),
+           P("filter", "string", "part of the import's name or library", max_len=120),
+           P("max_depth", "integer", "how many calls deep to follow (default 6)", lo=1, hi=20, default=6),
+           _limit(60), _offset()],
+          READ, "reachable_imports", r_reachable_imports, "Reachable imports"),
+        # -- deterministic triage
+        t("scan_dangerous_calls",
+          "Find every call to a risky library function (strcpy, sprintf, memcpy, printf with a variable format, system, LoadLibrary, "
+          "malloc with arithmetic ...), with the decompiled call line and a first risk judgement (0-3) from its arguments. Same results "
+          "every time, no model needed: a starting list of code to read with analyze_function, not proof of a bug.",
+          [P("category", "string", "only this kind (default any): " + ", ".join(T.DANGEROUS_CATEGORIES), enum=("any",) + T.DANGEROUS_CATEGORIES),
+           P("filter", "string", "part of the API name, e.g. memcpy", max_len=120),
+           P("show_code", "boolean", "decompile callers to show each call and judge its arguments (default true)", default=True),
+           P("max_decompile", "integer", "how many calling functions to decompile (default 40)", lo=0, hi=400, default=40),
+           _limit(30), _offset()],
+          READ, "dangerous_calls", r_dangerous, "Scan for dangerous calls"),
+        t("search_code",
+          "Search the decompiled code of many functions for some text ('*' matches anything, e.g. 'if (*== 0x5a4d)'). Decompiles as it goes, "
+          "so big programs are searched in slices: the answer says which slice was covered and how to continue with start. Use filter or "
+          "min_size to narrow it.",
+          [P("query", "string", "text to find (case-insensitive; '*' = anything; at most 3 of them)", required=True, max_len=200),
+           P("filter", "string", "only functions whose name contains this", max_len=120),
+           P("min_size", "integer", "skip functions smaller than this many bytes", lo=0, hi=1 << 24),
+           P("start", "integer", "continue from this candidate number (from the previous answer)", lo=0, hi=1 << 31),
+           P("max_functions", "integer", "how many functions to decompile in this call (default 300)", lo=1, hi=5000, default=300),
+           _limit(40)],
+          READ, "search_code", r_search_code, "Search decompiled code"),
+        t("find_constants",
+          "Find instructions that use a number as an immediate operand: magic numbers, IOCTL codes, sizes, or a whole preset of well-known "
+          "algorithm constants (crypto: MD5/SHA/AES/TEA/ChaCha/CRC, hash, prng) to spot hand-written crypto and checksums. Does not look "
+          "inside data tables (use find_bytes).",
+          [P("value", "string", "number to find, 0x... or decimal", max_len=40),
+           P("preset", "string", "or a group of well-known constants: " + ", ".join(T.CONSTANT_PRESETS), enum=tuple(T.CONSTANT_PRESETS)),
+           P("function", "string", "only search inside this function", max_len=128),
+           P("start", "string", "continue from this address (from the previous answer)", max_len=40),
+           _limit(40)],
+          READ, "find_constants", r_constants, "Find constants"),
+        t("find_bytes",
+          "Find a byte pattern in the program's memory (hex bytes, '??' = any byte), e.g. a table, header or key. preset=crypto looks for "
+          "the AES S-box, SHA-256/MD5/CRC-32 tables, ChaCha and Blowfish constants and the Base64 alphabet. Shows how many references "
+          "each hit has.",
+          [P("pattern", "string", "hex bytes such as 'de ad ?? ef' (at least two exact bytes)", max_len=250),
+           P("preset", "string", "or a group of well-known tables: " + ", ".join(T.BYTE_PRESETS), enum=tuple(T.BYTE_PRESETS)),
+           P("limit", "integer", "most matches to return (default 20)", lo=1, hi=100, default=20)],
+          READ, "find_bytes", r_bytes, "Find bytes"),
+        # -- program facts
+        t("get_memory_map",
+          "The program's memory blocks (sections): address range, read/write/execute, and entropy (bits per byte; close to 8 means "
+          "compressed, encrypted or packed). Warns about writable+executable blocks.",
+          [P("entropy", "boolean", "compute entropy from the first 64 KB of each block (default true)", default=True)],
+          READ, "memory_map", r_memory_map, "Memory map"),
+        t("get_pe_info",
+          "Windows PE facts from the headers: DLL or EXE, machine, subsystem, ASLR/DEP/CFG flags, sections, data directories, version "
+          "strings (company, product, original file name), PDB path, signed or not, .NET or not, and packer-style warnings.",
+          [], READ, "pe_info", r_pe_info, "PE info"),
+        t("get_type",
+          "Describe a data type by name: a structure's fields, an enum's values, a typedef's target. Check that a type exists (and its layout) "
+          "before using it in set_function_signature, retype_variable or create_struct.",
+          [P("name", "string", "type name, e.g. MyStruct or uint", required=True, max_len=120)], READ, "get_type", r_type, "Describe a type"),
         t("get_notes",
           "Search the notes saved for this program: function summaries and free notes, kept in the project between sessions. Check here before reading a function again.",
           [P("filter", "string", "part of a name, address or text", max_len=120), _limit(30), _offset()], READ, "notes_list", r_notes, "Get notes"),
@@ -452,6 +751,30 @@ def build_tools() -> list[Tool]:
           EDIT_SAFE, "rename_function", r_rename_function, "Rename a function"),
         t("undo_edit", "Undo an edit made through Jix, by its id from list_edits. Refused if the thing was changed again since.",
           [P("id", "integer", "edit id", required=True, lo=0, hi=1 << 30)], EDIT_SAFE, "journal_undo", r_undo, "Undo an edit"),
+        t("set_function_signature",
+          "Give a function a proper prototype so the decompiler output becomes readable: return type, parameter types and names, calling "
+          "convention, e.g. 'int __stdcall name(void *ctx, char *buf, uint len)'. The name in the prototype is ignored (use rename_function). "
+          "Types: C built-ins (int, uint, char, uchar, short, ushort, long, ulong, longlong, ulonglong, void, bool, float, double, wchar_t, "
+          "undefined4 ...), Windows names (DWORD, HANDLE, LPCSTR ...) and existing types (see get_type); add '*' for pointers. Unless "
+          "the server was started with --edits all, only functions whose signature is still automatic can be changed.",
+          [P("function", "string", FN, required=True, max_len=128),
+           P("signature", "string", "the prototype", required=True, max_len=400)],
+          EDIT_SAFE, "set_signature", r_set_signature, "Set a function signature"),
+        t("create_struct",
+          "Define a new structure type from a field list so it can be applied with retype_variable. Fields are 'type name' separated by ';' "
+          "and are packed one after another with no padding; put '@0x10' before a field to place it at an offset, and [N] after the name "
+          "for an array, e.g. 'uint magic; ushort version; @0x10 char name[32]; void *next'. Refuses a name that already exists.",
+          [P("name", "string", "new structure name (letters, digits, underscores)", required=True, max_len=128),
+           P("fields", "string", "the fields", required=True, max_len=3000),
+           P("size", "integer", "make the structure at least this many bytes (optional)", lo=0, hi=1 << 24)],
+          EDIT_SAFE, "create_struct", r_create_struct, "Create a structure"),
+        t("retype_variable",
+          "Change the data type of a local variable or parameter, as named in get_function_code output, e.g. type 'MyStruct *' or 'char *'. "
+          "The new type must have the same size as the old one.",
+          [P("function", "string", FN, required=True, max_len=128),
+           P("variable", "string", "current name of the variable", required=True, max_len=128),
+           P("type", "string", "new type, e.g. 'char *' or 'MyStruct *'", required=True, max_len=120)],
+          EDIT_ALL, "retype_variable", r_retype, "Retype a variable"),
         t("rename_variable", "Rename a local variable or parameter, as it appears in get_function_code output.",
           [P("function", "string", FN, required=True, max_len=128), P("old_name", "string", "current name", required=True, max_len=128),
            P("new_name", "string", "letters, digits and underscores", required=True, max_len=128)],

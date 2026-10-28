@@ -21,6 +21,7 @@ from collections import OrderedDict
 from typing import Any
 
 from . import protocol as P
+from .ghidra_analysis import AnalysisMixin
 
 log = logging.getLogger("bridge.ghidra")
 
@@ -42,7 +43,7 @@ EDIT_SOURCES = ("user", "agent", "agent-auto")
 UNNAMED_RE = re.compile(r"^(FUN_|SUB_|sub_|thunk_FUN_|thunk_SUB_|LAB_)")
 
 
-class GhidraBackend:
+class GhidraBackend(AnalysisMixin):
     def __init__(self, program: Any, cache_size: int = 256):
         # Imports valid only once the JVM is running.
         from ghidra.app.decompiler import DecompInterface, DecompileOptions
@@ -66,6 +67,7 @@ class GhidraBackend:
         self._cache_size = cache_size
         self._function_index: list[dict] | None = None
         self._imports: list[tuple] | None = None  # (library, name, symbol), sorted; imports never change
+        self._init_analysis()
 
         self._ifc = DecompInterface()
         opts = DecompileOptions()
@@ -105,6 +107,7 @@ class GhidraBackend:
             "rename_function": self.rename_function,
             "rename_variable": self.rename_variable,
             "set_comment": self.set_comment,
+            **self.analysis_methods(),
         }
 
     # -- RPC methods ---------------------------------------------------------
@@ -606,8 +609,10 @@ class GhidraBackend:
                 raise P.BridgeError(P.NOT_FOUND, f"no journal entry {eid}")
             if entry.get("undone"):
                 raise P.BridgeError(P.INVALID_PARAMS, "that edit was already undone")
-            addr = self._address_of(entry["address"])
             kind = entry["kind"]
+            if kind in ("set_signature", "retype_variable", "create_struct"):
+                return self._undo_type_edit(eid, journal, entry)
+            addr = self._address_of(entry["address"])
             if kind == "rename_function":
                 func = self._program.getFunctionManager().getFunctionAt(addr)
                 if func is None:
@@ -672,9 +677,9 @@ class GhidraBackend:
             edits = [e for e in (self._load("journal") or {"entries": []})["entries"] if not e.get("undone")]
             lines += ["", f"## Edits made ({len(edits)})", ""]
             for e in edits:
-                what = {"rename_function": "renamed function", "rename_variable": "renamed variable", "set_comment": "comment"}.get(
-                    e["kind"], e["kind"]
-                )
+                what = {"rename_function": "renamed function", "rename_variable": "renamed variable", "set_comment": "comment",
+                        "set_signature": "changed signature", "retype_variable": "retyped variable",
+                        "create_struct": "created structure"}.get(e["kind"], e["kind"])
                 lines.append(f"- {e['time']} [{e['source']}] {what} at `{e['address']}`: {e['old']!r} -> {e['new']!r}")
             if not edits:
                 lines.append("(none)")
@@ -814,6 +819,7 @@ class GhidraBackend:
         thousands of functions) rebuilding it after every edit would make each edit slow.
         Returns whether the project file is up to date (False: the edit is only in memory)."""
         self._cache.clear()
+        self._clear_analysis_caches()
         if renamed is not None and self._function_index is not None:
             for row in self._function_index:
                 if row["address"] == renamed[0]:

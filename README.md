@@ -68,6 +68,16 @@ through Jix: `python jix_mcp.py --workspace D:\binaries` (or `--attach 127.0.0.1
 Edits are off, safe-only (default) or full with `--edits none|safe|all`, and every edit is journaled and undoable. Client
 configuration, the tool list and safety notes: [docs/mcp.md](docs/mcp.md).
 
+### Deeper analysis and type tools (MCP server)
+
+Beyond the one-function tools, the MCP server answers whole-program questions and fixes types: `find_call_paths`,
+`get_call_tree`, `reachable_imports` (what can this entry point do, and through which chain?); deterministic scans
+`scan_dangerous_calls`, `search_code`, `find_constants` / `find_bytes` (crypto constants and tables), `get_pe_info`,
+`get_memory_map` (what kind of file, packed?); and edits `set_function_signature`, `create_struct`, `retype_variable`
+(all journaled and undoable). Details and safety levels: [docs/mcp.md](docs/mcp.md). They are implemented in
+`bridge/ghidra_analysis.py` on top of pure-Python modules (`graph.py`, `triage.py`, `ctypes_parse.py`, `pe.py`); the
+in-app agent (`src/agent.c`) does not offer them yet.
+
 ## AI agent (the model uses tools by itself)
 
 Tick **Agent mode** in the AI pane and the model stops being a one-function chat: it can explore the whole open
@@ -220,7 +230,9 @@ packets, chunked encoding, plain-text fallback, errors and an unreachable servic
 - Settings/workspace/editor UI verified on Windows 11 against fake bridge + fake Ollama/LM Studio servers (connection
   tests, streamed tool calls, find/go-to/history/zoom, tools menu); the native folder/file/save dialogs and real
   Ghidra/LM Studio sessions are not yet exercised.
-- Bridge Ghidra backend: written against the PyGhidra API but **not yet run against a real Ghidra install**.
+- Bridge Ghidra backend: written against the PyGhidra API but **not yet run against a real Ghidra install**. The newer
+  analysis/type tools (`bridge/ghidra_analysis.py`) are covered by pure-Python tests and a fake-Ghidra adapter test, plus live
+  tests (`tests/test_ghidra_analysis_live.py`) that have not been run yet; see HANDOFF.md.
 - UI: verified under Wine + Xvfb with fake services (full select -> analyse -> inject flow), not yet on native
   Windows 11 or with a real model. Expect to tune fonts/layout and prompts (model quality is unmeasured).
 - Possible next steps: auto-launch the bridge, rename-in-Ghidra write-back, xref/call-graph context for the model,

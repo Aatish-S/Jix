@@ -66,6 +66,20 @@ PROGRAM_METHODS = (
     "rename_function",
     "rename_variable",
     "set_comment",
+    # deeper analysis and type edits (ghidra_analysis.py)
+    "call_paths",
+    "call_tree",
+    "reachable_imports",
+    "dangerous_calls",
+    "search_code",
+    "find_constants",
+    "find_bytes",
+    "memory_map",
+    "pe_info",
+    "get_type",
+    "set_signature",
+    "retype_variable",
+    "create_struct",
 )
 
 Opener = Callable[[Path], "tuple[Any, Callable[[], None]]"]
