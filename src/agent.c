@@ -89,7 +89,97 @@ static const AgentTool TOOLS[] = {
      "\"kind\":{\"type\":\"string\",\"enum\":[\"eol\",\"plate\",\"pre\"],\"description\":\"eol = end of line (default), "
      "plate = banner above a function\"}},\"required\":[\"address\",\"text\"]}",
      1},
+    /* Whole-program questions and type edits. These go through the bridge's tool_call, which checks the arguments and
+     * writes the answer as text exactly like the MCP server (see TEXT_TOOLS in bridge/workspace.py). */
+    {"find_call_paths",
+     "Shortest chain of calls from one function to another function or to an imported library function (e.g. from the entry "
+     "point to CreateFileW or recv): can this code reach that call, and through what?",
+     "{\"type\":\"object\",\"properties\":{\"source\":{\"type\":\"string\",\"description\":\"function (address or name)\"},"
+     "\"target\":{\"type\":\"string\",\"description\":\"function, or an imported name such as CreateFileW\"},"
+     "\"max_depth\":{\"type\":\"integer\",\"description\":\"longest chain in calls (default 8)\"}},\"required\":[\"source\",\"target\"]}",
+     0},
+    {"get_call_tree",
+     "The functions a function calls (or that call it), several levels deep, as an indented tree: a quick map of what it is "
+     "built from.",
+     "{\"type\":\"object\",\"properties\":{" FN_PROP ",\"direction\":{\"type\":\"string\",\"enum\":[\"callees\",\"callers\"]},"
+     "\"depth\":{\"type\":\"integer\",\"description\":\"levels (default 3)\"}},\"required\":[\"function\"]}",
+     0},
+    {"reachable_imports",
+     "Every library function a function can end up calling, however deep, grouped by kind (file, network, registry, crypto, "
+     "process ...) with the chain to each. The fastest way to see what an entry point or handler can do.",
+     "{\"type\":\"object\",\"properties\":{" FN_PROP ",\"category\":{\"type\":\"string\",\"description\":\"only this kind, e.g. "
+     "network or file\"},\"filter\":{\"type\":\"string\"}," LIMIT_PROP("100") "," OFFSET_PROP "},\"required\":[\"function\"]}",
+     0},
+    {"scan_dangerous_calls",
+     "Find calls to risky library functions (strcpy, sprintf, memcpy, printf with a variable format, system, LoadLibrary ...) "
+     "with the decompiled call and a first risk judgement 0-3. Always the same answer, a list of code worth reading, not proof "
+     "of a bug.",
+     "{\"type\":\"object\",\"properties\":{\"category\":{\"type\":\"string\",\"description\":\"unbounded-copy, format, "
+     "sized-copy, input, alloc, exec, load ... (default any)\"},\"filter\":{\"type\":\"string\",\"description\":\"API name, "
+     "e.g. memcpy\"}," LIMIT_PROP("100") "," OFFSET_PROP "}}",
+     0},
+    {"search_code",
+     "Search the decompiled code of many functions for some text ('*' matches anything). Done in slices on big programs: the "
+     "answer says how to continue with start.",
+     "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\"},\"filter\":{\"type\":\"string\",\"description\":\"only "
+     "functions whose name contains this\"},\"start\":{\"type\":\"integer\",\"description\":\"continue from here\"}},"
+     "\"required\":[\"query\"]}",
+     0},
+    {"find_constants",
+     "Find instructions that use a number as an operand: a magic number, an IOCTL code, or a preset of well-known algorithm "
+     "constants (crypto, hash, prng) to spot hand-written crypto.",
+     "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"0x... or decimal\"},\"preset\":"
+     "{\"type\":\"string\",\"enum\":[\"crypto\",\"hash\",\"prng\",\"all\"]},\"function\":{\"type\":\"string\",\"description\":"
+     "\"only inside this function\"}}}",
+     0},
+    {"find_bytes",
+     "Find a byte pattern in memory (hex bytes, ?? = any byte), or preset=crypto for the AES S-box, SHA-256/MD5/CRC tables and "
+     "similar. Shows how many references each hit has.",
+     "{\"type\":\"object\",\"properties\":{\"pattern\":{\"type\":\"string\",\"description\":\"e.g. de ad ?? ef\"},\"preset\":"
+     "{\"type\":\"string\",\"enum\":[\"crypto\"]}}}",
+     0},
+    {"get_memory_map",
+     "The memory blocks (sections) with permissions and entropy; warns about writable+executable or packed-looking blocks.",
+     "{\"type\":\"object\",\"properties\":{}}", 0},
+    {"get_pe_info",
+     "Windows PE facts: DLL or EXE, machine, protections, sections, version strings, PDB path, signed or not, packer warnings.",
+     "{\"type\":\"object\",\"properties\":{}}", 0},
+    {"get_type",
+     "Describe a data type by name: a structure's fields, an enum's values, a typedef's target. Check a type exists before using "
+     "it in an edit.",
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}", 0},
+    {"set_function_signature",
+     "Give a function a proper prototype so its code reads well, e.g. 'int __stdcall f(void *ctx, char *buf, uint len)'. The "
+     "name in it is ignored. The user must approve.",
+     "{\"type\":\"object\",\"properties\":{" FN_PROP ",\"signature\":{\"type\":\"string\",\"description\":\"the prototype\"}},"
+     "\"required\":[\"function\",\"signature\"]}",
+     1},
+    {"create_struct",
+     "Define a structure from 'type name' fields separated by ';' (packed; '@0x10' before a field sets its offset; [N] after "
+     "the name for an array). The user must approve.",
+     "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"},\"fields\":{\"type\":\"string\",\"description\":\"e.g. "
+     "uint magic; ushort version; @0x10 char name[32]; void *next\"}},\"required\":[\"name\",\"fields\"]}",
+     1},
+    {"retype_variable",
+     "Change the type of a local variable or parameter as named in get_function_code output, e.g. 'MyStruct *'. The new type "
+     "must have the same size. The user must approve.",
+     "{\"type\":\"object\",\"properties\":{" FN_PROP ",\"variable\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"}},"
+     "\"required\":[\"function\",\"variable\",\"type\"]}",
+     1},
 };
+
+/* The tools that run through the bridge's tool_call and come back as ready-made text. */
+static const char *const TEXT_TOOLS[] = {"find_call_paths", "get_call_tree", "reachable_imports", "scan_dangerous_calls",
+                                         "search_code", "find_constants", "find_bytes", "get_memory_map", "get_pe_info",
+                                         "get_type", "set_function_signature", "create_struct", "retype_variable"};
+
+static int is_text_tool(const char *name)
+{
+    size_t i;
+    for (i = 0; i < sizeof TEXT_TOOLS / sizeof TEXT_TOOLS[0]; i++)
+        if (!strcmp(name, TEXT_TOOLS[i])) return 1;
+    return 0;
+}
 
 static const char SYSTEM_PROMPT[] =
     "You are Jix, a reverse-engineering assistant inside a binary analysis tool. You can call tools to inspect the open "
@@ -101,6 +191,10 @@ static const char SYSTEM_PROMPT[] =
     "- Rename or comment only when you are confident, using descriptive snake_case names. Comments, and names for functions "
     "that still have a generated name (FUN_...), are applied at once and the user can undo them; any other rename needs "
     "the user's approval, so explain briefly why.\n"
+    "- For questions about the whole program use the analysis tools instead of reading many functions: reachable_imports (what "
+    "can this entry point do?), find_call_paths (can A reach B?), scan_dangerous_calls, find_constants / find_bytes (crypto), "
+    "get_pe_info / get_memory_map. Fix types with set_function_signature, create_struct and retype_variable (the user approves "
+    "each).\n"
     "- Keep notes: once you know what a function does, save a one-line summary with save_note (its address and the text). "
     "Before reading a function, check get_notes: a saved summary may already answer the question.\n"
     "- When you are done, answer with a short summary of what you found and what you changed. If a tool reports an error, "
@@ -424,6 +518,11 @@ int agent_prepare(const AgentTool *t, const cJSON *args, const char **method, cJ
         cJSON_AddStringToObject(p, "address", a);
         cJSON_AddStringToObject(p, "text", c);
         cJSON_AddStringToObject(p, "kind", k);
+    } else if (is_text_tool(name)) {
+        *method = "tool_call";
+        cJSON_AddStringToObject(p, "tool", name);
+        cJSON_AddItemToObject(p, "arguments", args ? cJSON_Duplicate(args, 1) : cJSON_CreateObject());
+        if (t->writes) cJSON_AddStringToObject(p, "source", "agent"); /* the edit history says the AI did it */
     } else {
         snprintf(err, n, "unknown tool '%s'", name);
         cJSON_Delete(p);
@@ -447,6 +546,13 @@ void agent_describe(const AgentTool *t, const cJSON *args, char *out, size_t n)
     } else if (!strcmp(name, "set_comment")) {
         const char *kind = jstr(args, "kind");
         snprintf(out, n, "add %s comment at %.40s: \"%.120s\"", *kind ? kind : "eol", jstr(args, "address"), jstr(args, "text"));
+    } else if (!strcmp(name, "set_function_signature")) {
+        snprintf(out, n, "set the signature of %.60s to: %.160s", jstr(args, "function"), jstr(args, "signature"));
+    } else if (!strcmp(name, "create_struct")) {
+        snprintf(out, n, "create the structure %.60s with fields: %.200s", jstr(args, "name"), jstr(args, "fields"));
+    } else if (!strcmp(name, "retype_variable")) {
+        snprintf(out, n, "change the type of %.40s in %.60s to %.80s", jstr(args, "variable"), jstr(args, "function"),
+                 jstr(args, "type"));
     } else {
         char *json = args ? cJSON_PrintUnformatted(args) : NULL;
         snprintf(tmp, sizeof tmp, "%s", json ? json : "{}");
@@ -464,6 +570,7 @@ static void put_unsaved(Buf *b, const cJSON *r)
 /* ---- bridge result -> text for the model ------------------------------------------- */
 
 #define CODE_MAX 5500
+#define TEXT_TOOL_MAX 6000 /* the analysis tools answer at length; a small local model's context cannot take all of it */
 
 /* A function's name, with its class in front when it has one ("Board::updateScore"). */
 static void put_qualified(Buf *b, const cJSON *row, size_t max)
@@ -733,6 +840,17 @@ char *agent_format(const AgentTool *t, const cJSON *r)
             bput(&b, "\n");
         }
         put_page(&b, (int)jnum(r, "offset", 0), shown, total);
+    } else if (is_text_tool(name)) {
+        const char *text = jstr(r, "text");
+        size_t len = strlen(text), shown = len > TEXT_TOOL_MAX ? TEXT_TOOL_MAX : len, i;
+        if (len > shown) { /* end on a whole line */
+            while (shown > TEXT_TOOL_MAX / 2 && text[shown - 1] != '\n') shown--;
+        }
+        for (i = 0; i < shown; i++)
+            if (text[i] != '\r') bput(&b, "%c", text[i]);
+        if (len > shown)
+            bput(&b, "\n[cut: %u more characters; narrow the request with a filter or category, or page on with offset/start]",
+                 (unsigned)(len - shown));
     } else {
         bput(&b, "Error: no formatter for tool %s", name);
     }

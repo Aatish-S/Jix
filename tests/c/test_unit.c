@@ -4,6 +4,7 @@
 #include <string.h>
 
 #include "agent.h"
+#include "anim.h"
 #include "analysis.h"
 #include "bridge_proc.h"
 #include "find.h"
@@ -247,13 +248,15 @@ static void test_settings(void)
     CHECK(a.llm.max_tokens == 3072); /* a reply is capped by default: a model that never stops must not run for half an hour */
     a.llm.max_tokens = 1500;
     a.zoom_pct = 130;
+    CHECK(a.animations == 1); /* on by default */
+    a.animations = 0;
     snprintf(a.tools[0].name, sizeof a.tools[0].name, "Hex editor");
     snprintf(a.tools[0].cmd, sizeof a.tools[0].cmd, "hexed.exe {file}");
     CHECK(settings_save(&a, file) == 0);
     CHECK(settings_load(&b, file) == 0);
     CHECK(b.llm.provider == LLM_PROVIDER_LMSTUDIO && b.llm.port == 4321 && strcmp(b.llm.model, "qwen2.5-coder-7b") == 0);
     CHECK(strcmp(b.llm.api_key, "lm-studio") == 0 && b.llm.temperature > 0.69 && b.llm.temperature < 0.71);
-    CHECK(b.llm.max_tokens == 1500);
+    CHECK(b.llm.max_tokens == 1500 && b.animations == 0);
     CHECK(b.zoom_pct == 130 && strcmp(b.tools[0].name, "Hex editor") == 0 && strcmp(b.tools[0].cmd, "hexed.exe {file}") == 0);
     CHECK(b.tools[1].name[0] == '\0');
 
@@ -265,7 +268,7 @@ static void test_settings(void)
     }
     CHECK(settings_load(&b, file) == 0);
     CHECK(b.bridge_port == 9876 && strcmp(b.bridge_host, "127.0.0.1") == 0 && b.llm.provider == LLM_PROVIDER_OLLAMA);
-    CHECK(b.llm.num_ctx == 8192 && b.zoom_pct == 100 && b.llm.max_tokens == 3072); /* an old file keeps the default */
+    CHECK(b.llm.num_ctx == 8192 && b.zoom_pct == 100 && b.llm.max_tokens == 3072 && b.animations == 1); /* an old file keeps the default */
     f = fopen(file, "wb");
     if (f) {
         fputs("not json at all", f);
@@ -448,6 +451,142 @@ static int prep(const char *tool, const char *args_json, const char **method, cJ
     return rc;
 }
 
+/* The whole-program tools run through the bridge's tool_call: arguments pass through for the bridge to check, edits are
+ * marked as the AI's, and the ready-made text is handed to the model (cut at a line when it is very long). */
+/* Animation maths: eased fades, pulses and a looping gradient behave at their ends and never leave their range. */
+static void test_anim(void)
+{
+    static const AnimRgb ring[3] = {{255, 0, 0}, {0, 255, 0}, {0, 0, 255}};
+    unsigned long ms;
+    float prev = -1.0f;
+    int last_alpha = 256;
+    AnimRgb c;
+
+    CHECK(anim_clamp01(-3.0f) == 0.0f && anim_clamp01(0.4f) == 0.4f && anim_clamp01(9.0f) == 1.0f);
+    CHECK(anim_ease_out(0.0f) == 0.0f && anim_ease_out(1.0f) == 1.0f && anim_ease_out(0.5f) > 0.5f); /* fast start */
+    CHECK(anim_ease_out(-1.0f) == 0.0f && anim_ease_out(2.0f) == 1.0f);
+    for (ms = 0; ms <= 1000; ms += 25) { /* monotone */
+        float e = anim_ease_out((float)ms / 1000.0f);
+        CHECK(e >= prev);
+        prev = e;
+    }
+
+    CHECK(anim_pulse(0, 1000) < 0.001f && anim_pulse(500, 1000) > 0.999f && anim_pulse(1000, 1000) < 0.001f);
+    CHECK(anim_pulse(123456, 0) == 0.0f); /* no period: no pulse, no division by zero */
+    for (ms = 0; ms < 5000; ms += 37) {
+        float p = anim_pulse(ms, 1300), l = anim_loop(ms, 1300);
+        CHECK(p >= 0.0f && p <= 1.0f && l >= 0.0f && l < 1.0f);
+    }
+
+    c = anim_mix(ring[0], ring[1], 0.0f);
+    CHECK(c.r == 255 && c.g == 0);
+    c = anim_mix(ring[0], ring[1], 1.0f);
+    CHECK(c.r == 0 && c.g == 255);
+    c = anim_mix(ring[0], ring[1], 0.5f);
+    CHECK(c.r > 120 && c.r < 135 && c.g > 120 && c.g < 135);
+    c = anim_mix(ring[0], ring[1], 7.0f); /* clamped */
+    CHECK(c.g == 255);
+
+    c = anim_ring(ring, 3, 0.0f);
+    CHECK(c.r == 255 && c.g == 0 && c.b == 0);
+    c = anim_ring(ring, 3, 1.0f / 3.0f); /* exactly the second stop */
+    CHECK(c.r == 0 && c.g == 255 && c.b == 0);
+    c = anim_ring(ring, 3, 1.0f); /* wraps to the first */
+    CHECK(c.r == 255 && c.g == 0);
+    c = anim_ring(ring, 3, -1.0f / 3.0f); /* negative times wrap too: the last stop */
+    CHECK(c.b == 255 && c.r == 0);
+    c = anim_ring(ring, 3, 2.9999f); /* just before the end it is nearly the first stop again */
+    CHECK(c.r > 250 && c.b < 5);
+    c = anim_ring(ring, 0, 0.5f);
+    CHECK(c.r == 0 && c.g == 0 && c.b == 0);
+
+    CHECK(anim_fade_out_alpha(0, 500) == 255 && anim_fade_out_alpha(500, 500) == 0 && anim_fade_out_alpha(900, 500) == 0);
+    CHECK(anim_fade_out_alpha(100, 0) == 0);
+    for (ms = 0; ms <= 500; ms += 20) { /* never brightens again */
+        int a = anim_fade_out_alpha(ms, 500);
+        CHECK(a >= 0 && a <= 255 && a <= last_alpha);
+        last_alpha = a;
+    }
+}
+
+static void test_agent_analysis_tools(void)
+{
+    static const char *const names[] = {"find_call_paths", "get_call_tree", "reachable_imports", "scan_dangerous_calls",
+                                        "search_code", "find_constants", "find_bytes", "get_memory_map", "get_pe_info",
+                                        "get_type", "set_function_signature", "create_struct", "retype_variable"};
+    static const char *const edits[] = {"set_function_signature", "create_struct", "retype_variable"};
+    char err[300], desc[400], line[32];
+    const char *method = NULL;
+    cJSON *params = NULL, *args, *res;
+    char *text, *big;
+    size_t i, j, n;
+
+    for (i = 0; i < sizeof names / sizeof names[0]; i++) {
+        const AgentTool *tl = agent_tool_find(names[i]);
+        int is_edit = 0;
+        const cJSON *inner, *src;
+        CHECK(tl != NULL);
+        if (!tl) continue;
+        for (j = 0; j < 3; j++) is_edit |= !strcmp(names[i], edits[j]);
+        CHECK((tl->writes != 0) == is_edit);
+        CHECK(prep(names[i], "{\"function\":\"f\",\"target\":\"CreateFileW\",\"signature\":\"int f(void)\"}", &method, &params, err,
+                   sizeof err) == 0);
+        CHECK(strcmp(method, "tool_call") == 0 && strcmp(cJSON_GetObjectItem(params, "tool")->valuestring, names[i]) == 0);
+        inner = cJSON_GetObjectItem(params, "arguments");
+        CHECK(cJSON_IsObject(inner) && strcmp(cJSON_GetObjectItem(inner, "function")->valuestring, "f") == 0);
+        src = cJSON_GetObjectItem(params, "source");
+        CHECK(is_edit ? (src && strcmp(src->valuestring, "agent") == 0) : src == NULL); /* the history says the AI made the edit */
+        cJSON_Delete(params);
+    }
+    CHECK(prep("get_pe_info", "{}", &method, &params, err, sizeof err) == 0 && cJSON_IsObject(cJSON_GetObjectItem(params, "arguments")));
+    cJSON_Delete(params);
+
+    args = cJSON_Parse("{\"function\":\"0x1000\",\"signature\":\"int f(void *ctx)\"}");
+    agent_describe(agent_tool_find("set_function_signature"), args, desc, sizeof desc);
+    CHECK(strstr(desc, "0x1000") && strstr(desc, "int f(void *ctx)") && strstr(desc, "signature"));
+    cJSON_Delete(args);
+    args = cJSON_Parse("{\"name\":\"Hdr\",\"fields\":\"uint magic; ushort version\"}");
+    agent_describe(agent_tool_find("create_struct"), args, desc, sizeof desc);
+    CHECK(strstr(desc, "Hdr") && strstr(desc, "uint magic"));
+    cJSON_Delete(args);
+    args = cJSON_Parse("{\"function\":\"f\",\"variable\":\"param_1\",\"type\":\"Hdr *\"}");
+    agent_describe(agent_tool_find("retype_variable"), args, desc, sizeof desc);
+    CHECK(strstr(desc, "param_1") && strstr(desc, "Hdr *") && strstr(desc, " f "));
+    cJSON_Delete(args);
+
+    /* a short answer is passed through (without carriage returns) ... */
+    res = cJSON_Parse("{\"text\":\"2 hits\\r\\nsecond line\",\"edit\":false}");
+    text = agent_format(agent_tool_find("scan_dangerous_calls"), res);
+    CHECK(text && strcmp(text, "2 hits\nsecond line") == 0);
+    free(text);
+    cJSON_Delete(res);
+    /* ... a very long one is cut at the end of a line, with a hint on how to narrow it */
+    n = 12000;
+    big = (char *)calloc(n, 1);
+    CHECK(big != NULL);
+    for (i = 0; big && strlen(big) + 12 < n; i++) {
+        snprintf(line, sizeof line, "row %05u\n", (unsigned)i);
+        strcat(big, line);
+    }
+    res = cJSON_CreateObject();
+    cJSON_AddStringToObject(res, "text", big ? big : "");
+    text = agent_format(agent_tool_find("reachable_imports"), res);
+    CHECK(text && strlen(text) < 6400 && strstr(text, "[cut: ") && strstr(text, "offset/start"));
+    CHECK(text && strstr(text, "row 00000\n") && !strstr(text, "row 01500")); /* the start is kept, the tail is not */
+    {
+        char *cut = text ? strstr(text, "\n[cut: ") : NULL;
+        CHECK(cut && cut > text && cut[-1] == '\n'); /* the text stops after a whole row, not in the middle of one */
+    }
+    free(text);
+    free(big);
+    cJSON_Delete(res);
+    res = cJSON_Parse("{}");
+    text = agent_format(agent_tool_find("get_pe_info"), res); /* an answer without text is empty, not a crash */
+    CHECK(text && text[0] == '\0');
+    free(text);
+    cJSON_Delete(res);
+}
+
 static void test_agent_core(void)
 {
     char err[300], desc[300];
@@ -459,7 +598,7 @@ static void test_agent_core(void)
     int n;
 
     /* the registry: every schema is valid JSON, names are unique, only the three edit tools need approval */
-    CHECK(agent_tool_count() == 17);
+    CHECK(agent_tool_count() == 30);
     for (i = 0; i < agent_tool_count(); i++) {
         const AgentTool *tl = agent_tool_at(i);
         cJSON *schema = cJSON_Parse(tl->schema);
@@ -468,10 +607,10 @@ static void test_agent_core(void)
         writes += tl->writes != 0;
         cJSON_Delete(schema);
     }
-    CHECK(writes == 3 && agent_tool_find("rename_function")->writes && agent_tool_find("set_comment")->writes);
+    CHECK(writes == 6 && agent_tool_find("rename_function")->writes && agent_tool_find("set_comment")->writes);
     CHECK(!agent_tool_find("get_function_code")->writes && agent_tool_find("run_shell") == NULL);
     tools = agent_tools_json();
-    CHECK(cJSON_GetArraySize(tools) == 17);
+    CHECK(cJSON_GetArraySize(tools) == 30);
     t = cJSON_GetArrayItem(tools, 0);
     CHECK(strcmp(cJSON_GetObjectItem(t, "type")->valuestring, "function") == 0);
     CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(t, "function"), "parameters") != NULL);
@@ -804,6 +943,8 @@ int main(void)
     test_highlight_find();
     test_bridge_proc();
     test_agent_core();
+    test_agent_analysis_tools();
+    test_anim();
     printf(failures ? "%d FAILURES\n" : "unit: all passed\n", failures);
     return failures ? 1 : 0;
 }

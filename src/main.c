@@ -28,6 +28,8 @@
 #include "nuklear.h"
 #include "nuklear_gdi.h"
 
+#include "theme.h"
+
 #include "agent.h"
 #include "analysis.h"
 #include "bridge_client.h"
@@ -107,6 +109,10 @@ typedef enum {
     ACT_SAVE_REPORT,
     ACT_UNDO_LAST,
     ACT_AI_TOOLS,
+    ACT_SCAN_PE,
+    ACT_SCAN_MEMORY,
+    ACT_SCAN_RISKY,
+    ACT_SCAN_CRYPTO,
     ACT_ESCAPE
 } Action;
 typedef enum { TAB_FILES, TAB_FUNCTIONS } LeftTab;
@@ -246,6 +252,7 @@ static void nw_clear(void);
 static void request_report(void);
 static void undo_last_edit(void);
 static void list_ai_tools(void);
+static void run_scan(const char *title, const char *tool, const char *args_json);
 
 /* ---- small helpers ------------------------------------------------------ */
 
@@ -1039,6 +1046,13 @@ static void run_extra_action(Action a, int *dialog)
     case ACT_EXPORT_REPORT: request_report(); break;
     case ACT_UNDO_LAST: undo_last_edit(); break;
     case ACT_AI_TOOLS: list_ai_tools(); break;
+    case ACT_SCAN_PE: run_scan("PE facts", "get_pe_info", "{}"); break;
+    case ACT_SCAN_MEMORY: run_scan("Memory map", "get_memory_map", "{}"); break;
+    case ACT_SCAN_RISKY: run_scan("Risky calls", "scan_dangerous_calls", "{\"limit\":25}"); break;
+    case ACT_SCAN_CRYPTO:
+        run_scan("Crypto constants", "find_constants", "{\"preset\":\"crypto\",\"limit\":25}");
+        run_scan("Crypto tables", "find_bytes", "{\"preset\":\"crypto\"}");
+        break;
     case ACT_SAVE_REPORT:
         *dialog = 1;
         if (g.report_text) save_text("report", "jix-report.md", g.report_text);
@@ -1375,11 +1389,43 @@ static void list_ai_tools(void)
         while ((dot = strchr(dot, '.')) != NULL && !(dot[1] == ' ' && dot[2] >= 'A' && dot[2] <= 'Z')) dot++; /* end of sentence, not "e.g." */
         n = dot ? (int)(dot - t->description) : (int)strlen(t->description);
         snprintf(line, sizeof line, "%-18s %.*s%s\n", t->name, n > 150 ? 150 : n, t->description,
-                 !t->writes ? "" : (!strcmp(t->name, "rename_variable") ? "  [asks you first]" : "  [applied at once if safe, else asks you]"));
+                 !t->writes ? "" : (!strcmp(t->name, "rename_function") || !strcmp(t->name, "set_comment")
+                                        ? "  [applied at once if safe, else asks you]" : "  [asks you first]"));
         tv_append(&g.chat, line, strlen(line));
     }
     chat_printf("%-18s %s\n", "consult_reasoner", g.settings.reasoner_model[0] ? "ask the second (reasoning) model  [on]" : "ask the second model  [off: set Settings > Reasoner]");
     chat_printf("Agent mode must be ticked to use them; Settings > AI agent controls approvals.\n\n");
+}
+
+/* Analyze menu: the app runs an analysis tool itself and prints the answer in the chat pane (no model involved). */
+static void run_scan(const char *title, const char *tool, const char *args_json)
+{
+    cJSON *p, *args;
+    if (!bridge_is_connected(&g.bridge)) {
+        set_status("Not connected to the bridge.");
+        return;
+    }
+    p = cJSON_CreateObject();
+    args = cJSON_Parse(args_json);
+    cJSON_AddStringToObject(p, "tool", tool);
+    cJSON_AddItemToObject(p, "arguments", args ? args : cJSON_CreateObject());
+    if (bridge_request(&g.bridge, BR_REQ_TOOL, "tool_call", p, title) >= 0) set_status("%s: working...", title);
+}
+
+static void on_scan_result(const char *title, const JrResponse *resp)
+{
+    if (resp->is_error) {
+        chat_printf("\n== %s ==\n%s\n", title, resp->message);
+        set_status("%s: %s", title, resp->message);
+        return;
+    }
+    chat_printf("\n== %s ==\n", title);
+    {
+        const char *text = jstr_of(resp->result, "text");
+        tv_append(&g.chat, text, strlen(text));
+    }
+    chat_printf("\n");
+    set_status("%s: done (see the AI pane).", title);
 }
 
 static void nw_clear(void)
@@ -1809,6 +1855,10 @@ static void on_bridge_event(BrEvent *ev)
                 g.report_text = dup_str(md);
                 if (g.report_text) g.ws.action = ACT_SAVE_REPORT;
             }
+            break;
+        }
+        if (ev->kind == BR_REQ_TOOL) {
+            on_scan_result(ev->tag, &ev->resp);
             break;
         }
         if (ev->kind == BR_REQ_ACTION) {
@@ -2782,6 +2832,9 @@ static const char *edit_kind_label(const char *kind)
     if (!strcmp(kind, "rename_function")) return "rename";
     if (!strcmp(kind, "rename_variable")) return "variable";
     if (!strcmp(kind, "set_comment")) return "comment";
+    if (!strcmp(kind, "set_signature")) return "signature";
+    if (!strcmp(kind, "retype_variable")) return "retype";
+    if (!strcmp(kind, "create_struct")) return "structure";
     return kind;
 }
 
@@ -2975,7 +3028,7 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     float rh = (float)row_h;
 
     nk_menubar_begin(ctx);
-    nk_layout_row_begin(ctx, NK_STATIC, rh, 5);
+    nk_layout_row_begin(ctx, NK_STATIC, rh, 6);
 
     nk_layout_row_push(ctx, menu_w(ctx, "File"));
     if (nk_menu_begin_label(ctx, "File", NK_TEXT_LEFT, nk_vec2(420, (13.0f + (g.ws.recent.n ? g.ws.recent.n + 1 : 0)) * (rh + 6) + 40))) {
@@ -3022,7 +3075,7 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     }
 
     nk_layout_row_push(ctx, menu_w(ctx, "View"));
-    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 10.0f * (rh + 6) + 20))) {
+    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 11.0f * (rh + 6) + 20))) {
         nk_layout_row_dynamic(ctx, rh, 1);
         if (nk_menu_item_label(ctx, "Files tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FILES;
         if (nk_menu_item_label(ctx, "Functions tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FUNCTIONS;
@@ -3040,11 +3093,26 @@ static void menu_bar(struct nk_context *ctx, int row_h)
             g.settings.highlight = !g.settings.highlight;
             settings_save(&g.settings, g.settings_file);
         }
+        if (nk_menu_item_label(ctx, g.settings.animations ? "[x] Animations" : "[ ] Animations", NK_TEXT_LEFT)) {
+            g.settings.animations = !g.settings.animations;
+            settings_save(&g.settings, g.settings_file);
+        }
         menu_item(ctx, g.think_open ? "[x] AI thinking window" : "[ ] AI thinking window", 1, ACT_THINKING);
         menu_item(ctx, g.nw_open ? "[x] Notes and edit history" : "[ ] Notes and edit history", 1, ACT_NOTES);
         menu_item(ctx, "Zoom In    Ctrl+=", 1, ACT_ZOOM_IN);
         menu_item(ctx, "Zoom Out    Ctrl+-", 1, ACT_ZOOM_OUT);
         menu_item(ctx, "Reset Zoom    Ctrl+0", 1, ACT_ZOOM_RESET);
+        nk_menu_end(ctx);
+    }
+
+    nk_layout_row_push(ctx, menu_w(ctx, "Analyze"));
+    if (nk_menu_begin_label(ctx, "Analyze", NK_TEXT_LEFT, nk_vec2(540, 5.0f * (rh + 6) + 20))) {
+        nk_layout_row_dynamic(ctx, rh, 1);
+        menu_item(ctx, "What is this file? (PE facts)", has_program, ACT_SCAN_PE);
+        menu_item(ctx, "Memory map and packing check", has_program, ACT_SCAN_MEMORY);
+        menu_item(ctx, "Scan for risky calls (strcpy, sprintf ...)", has_program, ACT_SCAN_RISKY);
+        menu_item(ctx, "Scan for crypto constants and tables", has_program, ACT_SCAN_CRYPTO);
+        nk_label(ctx, "Results appear in the AI pane.", NK_TEXT_LEFT);
         nk_menu_end(ctx);
     }
 
@@ -3076,14 +3144,35 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     nk_menubar_end(ctx);
 }
 
+static unsigned long g_ui_t0; /* when the window first drew: the animations run on the time since then */
+
+/* What the banner and the status bar show: connection, the model, and whether the AI is working right now. */
+static ThemeState theme_state(void)
+{
+    ThemeState s;
+    int working = llm_busy(g.llm) || (g.rllm && llm_busy(g.rllm)) ||
+                  (g.agent && agent_state(g.agent) != AG_IDLE && agent_state(g.agent) != AG_APPROVAL);
+    s.bridge = bridge_is_connected(&g.bridge) ? 2 : bp_running(&g.bp) ? 1 : 0;
+    s.busy = working;
+    s.animate = g.settings.animations;
+    s.provider = llm_provider_name(g.settings.llm.provider);
+    s.model = g.model;
+    return s;
+}
+
 static void draw_ui(struct nk_context *ctx, int w, int h, int row_h)
 {
     char status[400];
     if (nk_begin(ctx, "root", nk_rect(0, 0, (float)w, (float)h), NK_WINDOW_NO_SCROLLBAR | NK_WINDOW_BACKGROUND)) {
-        struct nk_rect r = nk_window_get_content_region(ctx);
-        float gh = r.h - (float)row_h - 22.0f - ((float)row_h + 12.0f); /* status row + menu bar */
+        struct nk_rect r = nk_window_get_content_region(ctx), bounds;
+        float banner_h = (float)row_h * 2.0f + 6.0f;
+        float gh = r.h - (float)row_h - 22.0f - ((float)row_h + 12.0f) - banner_h - 8.0f; /* status row, menu bar, banner */
+        unsigned long now = (unsigned long)(nb_now_ms() - g_ui_t0);
+        ThemeState ts = theme_state();
 
         menu_bar(ctx, row_h);
+        nk_layout_row_dynamic(ctx, banner_h, 1);
+        if (nk_widget(&bounds, ctx)) theme_banner(ctx, bounds, now, &ts);
         nk_layout_row_begin(ctx, NK_DYNAMIC, gh, 3);
         nk_layout_row_push(ctx, 0.22f);
         if (nk_group_begin_titled(ctx, "g_funcs", "Workspace", NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
@@ -3104,8 +3193,12 @@ static void draw_ui(struct nk_context *ctx, int w, int h, int row_h)
 
         snprintf(status, sizeof status, "Ghidra: %s | %s: %s | %s", bridge_is_connected(&g.bridge) ? "connected" : bp_running(&g.bp) ? "starting..." : "offline",
                  llm_provider_name(g.settings.llm.provider), g.model, g.status);
-        nk_layout_row_dynamic(ctx, (float)row_h, 1);
-        nk_label(ctx, status, NK_TEXT_LEFT);
+        nk_layout_row_dynamic(ctx, (float)row_h + 4.0f, 1);
+        if (nk_widget(&bounds, ctx)) {
+            snprintf(status, sizeof status, "%s: %s | %s", llm_provider_name(g.settings.llm.provider), g.model, g.status);
+            theme_statusbar(ctx, bounds, now, &ts, status);
+        }
+        if (ts.animate) theme_fade_in(ctx, nk_rect(0, 0, (float)w, (float)h), now);
     }
     nk_end(ctx);
 }
@@ -3118,6 +3211,9 @@ static LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
         PostQuitMessage(0);
         return 0;
     }
+    /* A bare Alt press (or Alt+F10) would start the window menu's modal loop, which stops this program's own loop: no
+     * redraws, no streaming text, no bridge polling until the next key. Alt+Space (the system menu) still works. */
+    if (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU && lp == 0) return 0;
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lp & (1 << 30))) { /* shortcuts; ignore auto-repeat */
         int ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = (lp & (1 << 29)) != 0;
         Action a = ACT_NONE;
@@ -3338,14 +3434,20 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     g_font = nk_gdifont_create("Consolas", 15 * g_dpi * st->zoom_pct / (96 * 100));
     ctx = nk_gdi_init(g_font, dc, (unsigned)rc.right, (unsigned)rc.bottom);
     g_ctx = ctx;
+    theme_apply(ctx);
+    g_ui_t0 = (unsigned long)nb_now_ms();
     if (open_settings) sui_open();
 
     while (running) {
         MSG msg;
         int had_msg = 0, net;
         int busy = llm_busy(g.llm) || (g.rllm && llm_busy(g.rllm));
+        /* The gradient, pulses and the start-up fade need frames of their own. Only while the window can be seen and used:
+         * focused, working, or still fading in; a background or minimised window stays idle. */
+        int animating = st->animations && !IsIconic(g_wnd) &&
+                        (busy || GetForegroundWindow() == g_wnd || nb_now_ms() - g_ui_t0 < 700u);
 
-        MsgWaitForMultipleObjects(0, NULL, FALSE, busy || g.decompiling ? 16 : 40, QS_ALLINPUT);
+        MsgWaitForMultipleObjects(0, NULL, FALSE, busy || g.decompiling ? 16 : animating ? 50 : 40, QS_ALLINPUT); /* the idle gradient is slow: 20 frames a second is smooth */
         nk_input_begin(ctx);
         while (PeekMessageW(&msg, NULL, 0, 0, PM_REMOVE)) {
             if (msg.message == WM_QUIT) running = 0;
@@ -3370,7 +3472,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         }
         if (g.nw_open && g.agent && agent_state(g.agent) != AG_IDLE && nb_now_ms() >= g.nw_next_ms + 1500u) g.nw_stale = 1; /* live while the AI works */
         if (had_msg || net) redraw = 2;
-        if (redraw > 0 || busy || g.probe_bridge.state == PROBE_RUNNING || g.probe_model.state == PROBE_RUNNING) {
+        if (redraw > 0 || busy || animating || g.probe_bridge.state == PROBE_RUNNING || g.probe_model.state == PROBE_RUNNING) {
             int row_h = (int)ctx->style.font->height + 4;
             GetClientRect(g_wnd, &rc);
             if (rc.right > 0 && rc.bottom > 0) {
@@ -3379,7 +3481,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                 draw_notes(ctx, rc.right, rc.bottom, row_h);
                 draw_ctxmenu(ctx, rc.right, rc.bottom, row_h);
                 draw_settings(ctx, rc.right, rc.bottom, row_h);
-                nk_gdi_render(nk_rgb(30, 30, 30));
+                nk_gdi_render(th_c(TH_BG));
             }
             if (redraw > 0) redraw--;
         }

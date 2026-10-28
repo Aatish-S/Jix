@@ -21,6 +21,7 @@ typedef enum {
     BR_REQ_NOTE_DEL,   /* note_delete */
     BR_REQ_REPORT,     /* report: Markdown to save */
     BR_REQ_ACTION,     /* a context-menu action; tag = "<action>:<address>" */
+    BR_REQ_TOOL,       /* tool_call from the Analyze menu; tag = the title to show; the answer is ready-made text */
     BR_REQ_PING        /* keepalive: the bridge closes a connection that stays silent for its idle timeout */
 } BrKind;
 typedef enum { BR_EV_CONNECTED = 1, BR_EV_DISCONNECTED, BR_EV_RESPONSE } BrEventType;

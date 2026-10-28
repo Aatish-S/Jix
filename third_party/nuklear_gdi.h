@@ -198,12 +198,68 @@ nk_gdi_stroke_rect(HDC dc, short x, short y, unsigned short w,
     }
 }
 
+/* A translucent rectangle: one pixel of the colour (premultiplied) stretched over the area with AlphaBlend. */
+static HDC nk_gdi_alpha_dc;
+static HBITMAP nk_gdi_alpha_bmp, nk_gdi_alpha_old;
+static unsigned int *nk_gdi_alpha_px;
+
+static void
+nk_gdi_alpha_fill(HDC dc, int x, int y, int w, int h, struct nk_color col)
+{
+    BLENDFUNCTION bf;
+    if (w <= 0 || h <= 0 || col.a == 0)
+        return;
+    if (!nk_gdi_alpha_dc) {
+        BITMAPINFO bi;
+        void *bits = NULL;
+        memset(&bi, 0, sizeof(bi));
+        bi.bmiHeader.biSize = sizeof(bi.bmiHeader);
+        bi.bmiHeader.biWidth = 1;
+        bi.bmiHeader.biHeight = -1;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 32;
+        bi.bmiHeader.biCompression = BI_RGB;
+        nk_gdi_alpha_dc = CreateCompatibleDC(dc);
+        nk_gdi_alpha_bmp = CreateDIBSection(nk_gdi_alpha_dc, &bi, DIB_RGB_COLORS, &bits, NULL, 0);
+        if (!nk_gdi_alpha_dc || !nk_gdi_alpha_bmp || !bits)
+            return;
+        nk_gdi_alpha_px = (unsigned int*)bits;
+        nk_gdi_alpha_old = (HBITMAP)SelectObject(nk_gdi_alpha_dc, nk_gdi_alpha_bmp);
+    }
+    if (!nk_gdi_alpha_px)
+        return;
+    *nk_gdi_alpha_px = ((unsigned int)col.a << 24) | ((unsigned int)(col.r * col.a / 255) << 16) |
+                       ((unsigned int)(col.g * col.a / 255) << 8) | (unsigned int)(col.b * col.a / 255);
+    bf.BlendOp = AC_SRC_OVER;
+    bf.BlendFlags = 0;
+    bf.SourceConstantAlpha = 255;
+    bf.AlphaFormat = AC_SRC_ALPHA;
+    AlphaBlend(dc, x, y, w, h, nk_gdi_alpha_dc, 0, 0, 1, 1, bf);
+}
+
+static void
+nk_gdi_alpha_free(void)
+{
+    if (nk_gdi_alpha_dc) {
+        SelectObject(nk_gdi_alpha_dc, nk_gdi_alpha_old);
+        DeleteObject(nk_gdi_alpha_bmp);
+        DeleteDC(nk_gdi_alpha_dc);
+    }
+    nk_gdi_alpha_dc = NULL;
+    nk_gdi_alpha_bmp = nk_gdi_alpha_old = NULL;
+    nk_gdi_alpha_px = NULL;
+}
+
 static void
 nk_gdi_fill_rect(HDC dc, short x, short y, unsigned short w,
     unsigned short h, unsigned short r, struct nk_color col)
 {
     COLORREF color = convert_color(col);
 
+    if (r == 0 && col.a < 255) { /* translucent (rounded corners stay opaque: GDI cannot blend a RoundRect) */
+        nk_gdi_alpha_fill(dc, x, y, w, h, col);
+        return;
+    }
     if (r == 0) {
         RECT rect;
         SetRect(&rect, x, y, x + w, y + h);
@@ -229,33 +285,23 @@ nk_gdi_rect_multi_color(HDC dc, short x, short y, unsigned short w,
     unsigned short h, struct nk_color left, struct nk_color top,
     struct nk_color right, struct nk_color bottom)
 {
-    BLENDFUNCTION alphaFunction;
-    GRADIENT_RECT gRect;
     GRADIENT_TRIANGLE gTri[2];
     TRIVERTEX vt[4];
-    alphaFunction.BlendOp = AC_SRC_OVER;
-    alphaFunction.BlendFlags = 0;
-    alphaFunction.SourceConstantAlpha = 0;
-    alphaFunction.AlphaFormat = AC_SRC_ALPHA;
 
-    /* TODO: This Case Needs Repair.*/
-    /* Top Left Corner */
+    /* Nuklear's corners: left = top-left, top = top-right, right = bottom-right, bottom = bottom-left.
+     * (This used to swap the last two and then blended the memory DC onto the window mid-frame.) */
     vt[0].x     = x;
     vt[0].y     = y;
     nk_gdi_set_vertexColor(&vt[0], left);
-    /* Top Right Corner */
     vt[1].x     = x+w;
     vt[1].y     = y;
     nk_gdi_set_vertexColor(&vt[1], top);
-    /* Bottom Left Corner */
     vt[2].x     = x;
     vt[2].y     = y+h;
-    nk_gdi_set_vertexColor(&vt[2], right);
-
-    /* Bottom Right Corner */
+    nk_gdi_set_vertexColor(&vt[2], bottom);
     vt[3].x     = x+w;
     vt[3].y     = y+h;
-    nk_gdi_set_vertexColor(&vt[3], bottom);
+    nk_gdi_set_vertexColor(&vt[3], right);
 
     gTri[0].Vertex1 = 0;
     gTri[0].Vertex2 = 1;
@@ -264,8 +310,6 @@ nk_gdi_rect_multi_color(HDC dc, short x, short y, unsigned short w,
     gTri[1].Vertex2 = 1;
     gTri[1].Vertex3 = 3;
     GdiGradientFill(dc, vt, 4, gTri, 2 , GRADIENT_FILL_TRIANGLE);
-    AlphaBlend(gdi.window_dc,  x, y, x+w, y+h,gdi.memory_dc, x, y, x+w, y+h,alphaFunction);
-
 }
 
 static BOOL
@@ -881,6 +925,7 @@ nk_gdi_handle_event(HWND wnd, UINT msg, WPARAM wparam, LPARAM lparam)
 NK_API void
 nk_gdi_shutdown(void)
 {
+    nk_gdi_alpha_free();
     DeleteObject(gdi.memory_dc);
     DeleteObject(gdi.bitmap);
     nk_free(&gdi.ctx);

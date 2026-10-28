@@ -247,8 +247,8 @@ class ProbeHandler(socketserver.StreamRequestHandler):
 # scripted model for the agent loop: speaks both the Ollama and the OpenAI/LM Studio dialect and checks
 # that the conversation the client sends back is well-formed for each of them
 
-def call(name, **args):
-    return (name, args)
+def call(_tool, **args):  # the tool name is positional-only in spirit: a tool may have an argument called name
+    return (_tool, args)
 
 
 AGENT_SCRIPTS = {
@@ -276,6 +276,11 @@ AGENT_SCRIPTS = {
                        call("list_functions", only_unnamed="true", min_size=16, offset=0)]),
                  ("", [call("get_function_code", function="entry", start_line=3, max_lines=2)]),
                  ("Triage done.", [])],
+    "analysis": [("", [call("reachable_imports", function="entry", category="network"), call("get_pe_info"),
+                       call("find_call_paths", source="entry", target="CreateFileW"),
+                       call("set_function_signature", function="0x1000", signature="int f(void *ctx)"),
+                       call("create_struct", name="Hdr", fields="uint magic; ushort version")]),
+                 ("Analysis finished.", [])],
     "cancel": [("", [call("list_functions"), call("get_program_info")]), ("Recovered.", [])],
 }
 AGENT_SCRIPTS["auto"] = AGENT_SCRIPTS["flow"]
@@ -307,7 +312,7 @@ COUNTER_SCENARIOS = {"compact"}  # the history is rewritten mid-run, so turns ar
 SUMMARY_TEXT = "- Goal: find the header parser.\n- Looked at program info and function 0x1000 (returns 0x5a4d).\n- Nothing renamed yet."
 
 
-def check_agent_history(problems, body, openai, tools=17):
+def check_agent_history(problems, body, openai, tools=30):
     if "tools" in body:  # an agent turn is capped so that one runaway reply cannot run for half an hour
         cap = body.get("max_tokens") if openai else (body.get("options") or {}).get("num_predict")
         if cap != 3072:
@@ -369,7 +374,7 @@ class AgentModelHandler(socketserver.StreamRequestHandler):
         openai = "/api/chat" not in request_line
         srv = self.server
         srv.requests.append(body)
-        check_agent_history(srv.problems, body, openai, getattr(srv, "expected_tools", 17))
+        check_agent_history(srv.problems, body, openai, getattr(srv, "expected_tools", 30))
         srv.last_tools = [m["content"] for m in body["messages"] if m.get("role") == "tool"]
         script = AGENT_SCRIPTS[srv.scenario]
         if body["messages"][0]["content"].startswith("You compress the history"):
@@ -526,13 +531,13 @@ def main():
         srv.shutdown()
     for provider in ("ollama", "lmstudio"):
         for scenario in ("flow", "auto", "deny", "invalid", "unknown", "loop", "textcall", "multi", "cancel", "continue",
-                         "think", "compact", "reasoner", "reasoner-down", "repeat", "newtools", "autosafe", "autosafe-named",
+                         "think", "compact", "reasoner", "reasoner-down", "repeat", "newtools", "analysis", "autosafe", "autosafe-named",
                          "runaway", "runaway-think", "runaway-forever", "truncated", "truncated-text"):
             srv = Tcp(("127.0.0.1", 0), AgentModelHandler)
             srv.scenario, srv.requests, srv.problems, srv.last_tools = scenario, [], [], []
             rport, rsrv = 0, None
             if scenario.startswith("reasoner"):
-                srv.expected_tools = 18  # the 17 tools plus consult_reasoner
+                srv.expected_tools = 31  # the 30 tools plus consult_reasoner
                 if scenario == "reasoner":
                     rsrv = Tcp(("127.0.0.1", 0), AgentModelHandler)
                     rsrv.scenario, rsrv.requests, rsrv.problems, rsrv.last_tools = "reasoner-model", [], [], []
@@ -579,7 +584,7 @@ def main():
             expect = {"invalid": "identifier", "unknown": "no tool named", "deny": "denied", "cancel": "Cancelled by the user",
                       "flow": "Renamed the function", "multi": "references to",
                       "reasoner": "It parses the MZ header", "reasoner-down": "the reasoner failed",
-                      "newtools": "Library calls (2)", "autosafe": "Saved the summary",
+                      "newtools": "Library calls (2)", "analysis": "reachable from entry", "autosafe": "Saved the summary",
                       "autosafe-named": "Renamed the function"}.get(scenario)
             if expect and expect not in joined:
                 print(f"  expected {expect!r} in the tool results the model saw, got: {joined[:200]!r}")

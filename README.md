@@ -76,7 +76,10 @@ Beyond the one-function tools, the MCP server answers whole-program questions an
 `get_memory_map` (what kind of file, packed?); and edits `set_function_signature`, `create_struct`, `retype_variable`
 (all journaled and undoable). Details and safety levels: [docs/mcp.md](docs/mcp.md). They are implemented in
 `bridge/ghidra_analysis.py` on top of pure-Python modules (`graph.py`, `triage.py`, `ctypes_parse.py`, `pe.py`); the
-in-app agent (`src/agent.c`) does not offer them yet.
+in-app agent (`src/agent.c`) offers the same 13 tools through the bridge's `tool_call` (same argument checks and same text as
+the MCP server; the three edits ask for your approval first), and the **Analyze** menu runs PE facts, the memory map, the
+risky-call scan and the crypto scans in one click and prints them in the AI pane. **View > Animations** turns the moving
+gradient, pulses and start-up fade off.
 
 ## AI agent (the model uses tools by itself)
 

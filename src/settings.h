@@ -32,6 +32,7 @@ typedef struct {
     int zoom_pct; /* UI scale, ZOOM_MIN..ZOOM_MAX percent */
     int line_numbers; /* gutter with line numbers in the code view */
     int highlight;    /* syntax colouring in the code view */
+    int animations;   /* moving gradient, pulses and fades (View > Animations) */
     int agent_mode;          /* the AI pane sends messages to the tool-using agent */
     int agent_auto_approve;  /* let the AI rename/comment without asking each time */
     int agent_auto_safe;     /* apply comments and names for unnamed functions at once (undoable); ask for the rest */

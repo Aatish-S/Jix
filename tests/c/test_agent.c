@@ -141,6 +141,9 @@ static cJSON *canned(const char *method)
                            "\"void entry(void)\\n{\\n  return;\\n}\\n\",\"total_lines\":4,\"end_line\":4,\"callers_total\":0,\"callers\":[],"
                            "\"callees_total\":1,\"callees\":[{\"name\":\"FUN_1000\",\"address\":\"0x1000\",\"external\":false}],"
                            "\"imports_total\":2,\"imports\":[\"CreateFileW\",\"CloseHandle\"],\"strings\":[]}");
+    if (!strcmp(method, "tool_call")) /* the bridge's ready-made text for the analysis tools */
+        return cJSON_Parse("{\"text\":\"3 library functions reachable from entry (searched 4 functions): network 1\\n[network]\\n"
+                           "  recv (WS2_32.DLL)  depth 2  via entry -> FUN_1000\",\"edit\":false}");
     if (!strcmp(method, "xrefs_to"))
         return cJSON_Parse("{\"address\":\"0x1000\",\"total\":1,\"references\":[{\"from\":\"0x510\",\"type\":\"UNCONDITIONAL_CALL\","
                            "\"function\":\"main\",\"function_address\":\"0x500\"}]}");
@@ -334,6 +337,18 @@ static int run(int port, int lms, const char *scenario, int rport)
         CHECK(strstr(t.params0[4], "\"only_unnamed\":true") && strstr(t.params0[4], "\"min_size\":16")); /* "true" string accepted */
         CHECK(strstr(t.params0[5], "\"start_line\":3") && strstr(t.params0[5], "\"max_lines\":2"));
         CHECK(strstr(t.log, "Triage done.") != NULL);
+    } else if (!strcmp(scenario, "analysis")) {
+        /* five whole-program tools: all run through tool_call; the two edits ask first and are marked as the AI's */
+        CHECK(strcmp(t.reason, "done") == 0 && t.exec_count == 5 && t.approvals == 2 && t.changed == 2);
+        for (int k = 0; k < 5; k++) CHECK(!strcmp(t.methods[k], "tool_call"));
+        CHECK(strstr(t.params0[0], "\"tool\":\"reachable_imports\"") && strstr(t.params0[0], "\"category\":\"network\""));
+        CHECK(strstr(t.params0[1], "\"tool\":\"get_pe_info\"") && !strstr(t.params0[1], "\"source\""));
+        CHECK(strstr(t.params0[2], "\"tool\":\"find_call_paths\"") && strstr(t.params0[2], "\"target\":\"CreateFileW\""));
+        CHECK(strstr(t.params0[3], "\"tool\":\"set_function_signature\"") && strstr(t.params0[3], "\"source\":\"agent\"") &&
+              !strstr(t.params0[3], "agent-auto")); /* signatures are never applied quietly */
+        CHECK(strstr(t.params0[4], "\"tool\":\"create_struct\"") && strstr(t.params0[4], "\"source\":\"agent\""));
+        CHECK(!strcmp(t.changed_tool, "create_struct"));
+        CHECK(strstr(t.log, "(waiting for your approval)") != NULL && strstr(t.log, "Analysis finished.") != NULL);
     } else if (!strcmp(scenario, "repeat")) {
         /* the first call runs; the next identical ones are answered locally, then the run is stopped */
         CHECK(strcmp(t.reason, "repeated calls") == 0 && t.exec_count == 1 && agent_steps(a) == 5);

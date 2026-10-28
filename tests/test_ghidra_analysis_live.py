@@ -367,6 +367,26 @@ class GhidraAnalysisLiveTest(unittest.TestCase):
         if not refused:
             self.skipTest("no variable bigger than one byte was found in the first large function of this sample")
 
+    def test_tool_call_gives_the_in_app_agent_the_same_text_as_the_mcp_server(self):
+        """The window's agent calls the analysis tools through tool_call; check the real chain on a real program."""
+        r = self.call("tool_call", tool="get_pe_info", arguments={})
+        self.assertFalse(r["edit"])
+        self.assertIn("Sections:", r["text"])
+        r = self.call("tool_call", tool="get_memory_map", arguments={})
+        self.assertIn("memory blocks", r["text"])
+        e = self.entry()
+        r = self.call("tool_call", tool="reachable_imports", arguments={"function": e["address"], "limit": 5})
+        self.assertIn("library functions reachable from", r["text"])
+        r = self.call("tool_call", tool="create_struct", arguments={"name": "JixToolCallProbe", "fields": "uint magic; ushort v"})
+        self.assertTrue(r["edit"])
+        self.assertIn("Created structure JixToolCallProbe", r["text"])
+        entry = next(x for x in self.call("journal_list", limit=20)["entries"] if x["new"] == "JixToolCallProbe")
+        self.assertEqual(entry["source"], "agent")  # the edit history says the AI did it
+        self.call("journal_undo", id=entry["id"])
+        self.assertIn("no type named", self.fails("get_type", P.NOT_FOUND, name="JixToolCallProbe"))
+        self.assertIn("is not a tool", self.fails("tool_call", P.INVALID_PARAMS, tool="rename_function", arguments={}))
+        self.assertIn("signature", self.fails("tool_call", P.INVALID_PARAMS, tool="set_function_signature", arguments={"function": "x"}))
+
     def test_report_names_the_new_edit_kinds(self):
         f = self.a_function()
         r = self.call("set_signature", function=f["address"], signature="void jix_report_test(void)", source="user")

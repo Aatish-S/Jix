@@ -17,6 +17,7 @@ void settings_defaults(Settings *s)
     s->zoom_pct = 100;
     s->line_numbers = 1;
     s->highlight = 1;
+    s->animations = 1;
     s->agent_max_steps = 25;
     s->agent_compact = 1;
     s->agent_auto_safe = 1;
@@ -99,6 +100,7 @@ int settings_load(Settings *s, const char *file)
         get_int(ui, "zoom_pct", &s->zoom_pct, ZOOM_MIN, ZOOM_MAX);
         get_int(ui, "line_numbers", &s->line_numbers, 0, 1);
         get_int(ui, "highlight", &s->highlight, 0, 1);
+        get_int(ui, "animations", &s->animations, 0, 1);
     }
 
     {
@@ -155,6 +157,7 @@ int settings_save(const Settings *s, const char *file)
     cJSON_AddNumberToObject(ui, "zoom_pct", s->zoom_pct);
     cJSON_AddNumberToObject(ui, "line_numbers", s->line_numbers);
     cJSON_AddNumberToObject(ui, "highlight", s->highlight);
+    cJSON_AddNumberToObject(ui, "animations", s->animations);
     {
         cJSON *ag = cJSON_AddObjectToObject(root, "agent");
         cJSON_AddNumberToObject(ag, "mode", s->agent_mode);

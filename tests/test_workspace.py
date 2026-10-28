@@ -188,5 +188,78 @@ class WorkspaceTest(unittest.TestCase):
             W.ProgramManager.open_blocking(self.mgr, self.root / "sub" / "b.exe")
 
 
+class ToolCallTest(unittest.TestCase):
+    """tool_call: the in-app agent runs the analysis tools through the same checks and text as the MCP server."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        (self.root / "a.dll").write_bytes(b"MZ\x00\x00")
+        self.seen = []
+
+        class Backend:
+            def methods(inner):
+                return {
+                    "memory_map": lambda p: {"blocks": [{"name": ".text", "start": "0x1000", "end": "0x1fff", "size": 4096, "read": True,
+                                                        "write": False, "execute": True, "initialized": True, "overlay": False}],
+                                             "warnings": [], "image_base": "0x1000"},
+                    "set_signature": lambda p: self.seen.append(dict(p)) or {"address": "0x1000", "name": "f", "old": "void f(void)",
+                                                                              "new": "int f(void)", "journal_id": 7, "saved": True},
+                }
+
+        self.mgr = W.ProgramManager(lambda path: (Backend(), lambda: None))
+        self.m = self.mgr.methods()
+        self.addCleanup(self.mgr.close)
+        self.m["workspace_open"]({"path": str(self.root)})
+
+    def open(self):
+        self.m["workspace_open_program"]({"path": "a.dll", "wait_seconds": 5})
+
+    def test_a_read_only_tool_returns_the_rendered_text(self):
+        self.open()
+        r = self.m["tool_call"]({"tool": "get_memory_map", "arguments": {}})
+        self.assertFalse(r["edit"])
+        self.assertIn("1 memory blocks", r["text"])
+        self.assertIn(".text", r["text"])
+
+    def test_an_edit_is_recorded_as_made_by_the_agent_unless_told_otherwise(self):
+        self.open()
+        args = {"function": "f", "signature": "int f(void)"}
+        r = self.m["tool_call"]({"tool": "set_function_signature", "arguments": args})
+        self.assertTrue(r["edit"])
+        self.assertIn("Edit #7", r["text"])
+        self.m["tool_call"]({"tool": "set_function_signature", "arguments": args, "source": "user"})
+        self.m["tool_call"]({"tool": "set_function_signature", "arguments": args, "source": "root"})
+        self.assertEqual([c["source"] for c in self.seen], ["agent", "user", "agent"])
+
+    def test_bad_arguments_are_refused_with_the_reason(self):
+        self.open()
+        with self.assertRaises(P.BridgeError) as cm:
+            self.m["tool_call"]({"tool": "set_function_signature", "arguments": {"function": "f"}})
+        self.assertEqual(cm.exception.code, P.INVALID_PARAMS)
+        self.assertIn("signature", cm.exception.message)
+
+    def test_only_the_analysis_tools_can_be_called_this_way(self):
+        self.open()
+        for name in ("rename_function", "workspace_open", "nope", "list_functions"):
+            with self.assertRaises(P.BridgeError) as cm:
+                self.m["tool_call"]({"tool": name, "arguments": {}})
+            self.assertEqual(cm.exception.code, P.INVALID_PARAMS, name)
+
+    def test_without_a_program_it_says_so(self):
+        with self.assertRaises(P.BridgeError) as cm:
+            self.m["tool_call"]({"tool": "get_memory_map", "arguments": {}})
+        self.assertEqual(cm.exception.code, W.NOT_READY)
+
+    def test_every_listed_tool_exists_and_reaches_a_routed_method(self):
+        from bridge import mcp_tools as MT
+
+        tools = {t.name: t for t in MT.build_tools()}
+        for name in W.TEXT_TOOLS:
+            self.assertIn(name, tools)
+            self.assertIn(tools[name].method, W.PROGRAM_METHODS, name)
+
+
 if __name__ == "__main__":
     unittest.main()

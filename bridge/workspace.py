@@ -82,6 +82,13 @@ PROGRAM_METHODS = (
     "create_struct",
 )
 
+# The deeper-analysis tools. The in-app agent calls them through "tool_call", which validates the arguments and renders the
+# answer exactly like the MCP server does (mcp_tools.py), so both front ends behave the same.
+TEXT_TOOLS = (
+    "find_call_paths", "get_call_tree", "reachable_imports", "scan_dangerous_calls", "search_code", "find_constants",
+    "find_bytes", "get_memory_map", "get_pe_info", "get_type", "set_function_signature", "create_struct", "retype_variable",
+)
+
 Opener = Callable[[Path], "tuple[Any, Callable[[], None]]"]
 
 
@@ -153,6 +160,7 @@ class ProgramManager:
             "workspace_status": self.workspace_status,
             "workspace_open_program": self.workspace_open_program,
             "workspace_close_program": self.workspace_close_program,
+            "tool_call": self.tool_call,
         }
         for name in PROGRAM_METHODS:
             m[name] = self._delegate(name)
@@ -168,6 +176,30 @@ class ProgramManager:
                 return fn(params)
 
         return call
+
+    def tool_call(self, params: dict) -> dict:
+        """Run one of the TEXT_TOOLS with the MCP tool's argument checking and return its answer as text.
+
+        params: tool (str), arguments (object), source ('agent' | 'agent-auto' | 'user', for edits; default 'agent')
+        Returns {"text": str, "edit": bool}.
+        """
+        from . import mcp_tools as MT
+
+        name = P.str_param(params, "tool", required=True)
+        if name not in TEXT_TOOLS:
+            raise P.BridgeError(P.INVALID_PARAMS, f"{name!r} is not a tool that can be called this way")
+        tool = next(t for t in MT.build_tools() if t.name == name)
+        args = params.get("arguments")
+        try:
+            bridge_params = tool.bridge_params(args if args is not None else {})
+        except MT.ToolError as e:
+            raise P.BridgeError(P.INVALID_PARAMS, str(e))
+        edit = tool.access != MT.READ
+        if edit:
+            source = params.get("source", "agent")
+            bridge_params["source"] = source if source in ("user", "agent", "agent-auto") else "agent"
+        result = self._delegate(tool.method)(bridge_params)
+        return {"text": MT.clip(tool.render(result)), "edit": edit}
 
     def workspace_open(self, params: dict) -> dict:
         raw = P.str_param(params, "path", required=True)
