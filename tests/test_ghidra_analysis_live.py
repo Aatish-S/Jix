@@ -152,6 +152,7 @@ class GhidraAnalysisLiveTest(unittest.TestCase):
             self.assertTrue({"api", "category", "severity", "function", "sites", "calls", "risk", "assessed"} <= set(g))
             self.assertTrue(all(re.fullmatch(r"0x[0-9a-f]+", s) for s in g["sites"]))
             self.assertTrue(0 <= g["risk"] <= 3)
+            self.assertEqual(len(g["sites"]), len(set(g["sites"])), f"{g['api']}: a call site is listed twice")  # stubs are referenced twice
         risks = [g["risk"] for g in r["rows"]]
         self.assertEqual(risks, sorted(risks, reverse=True))  # worst first
         self.fails("dangerous_calls", P.INVALID_PARAMS, category="nonsense")
@@ -331,6 +332,40 @@ class GhidraAnalysisLiveTest(unittest.TestCase):
         self.assertEqual(undone["kind"], "retype_variable")
         self.fails("retype_variable", P.NOT_FOUND, function=f["address"], variable="no_such_variable", type="int")
         self.fails("retype_variable", P.INVALID_PARAMS, function=f["address"], variable=var, type="int;")
+
+    def test_undoing_a_signature_edit_makes_the_signature_automatic_again(self):
+        """Applying a prototype marks the signature as set by hand; undo must put the old state back, or safe mode would
+        refuse to touch the function ever again."""
+        prog = self.mgr._backend._program
+        f = self.a_function()
+        func = prog.getFunctionManager().getFunctionAt(prog.getAddressFactory().getAddress(f["address"]))
+        before = str(func.getSignatureSource())
+        if before not in ("DEFAULT", "ANALYSIS"):
+            self.skipTest(f"the first function of this sample already has a {before} signature")
+        r = self.call("set_signature", function=f["address"], signature="int jix_undo_src(void *a)", source="user")
+        self.assertNotIn(str(func.getSignatureSource()), ("DEFAULT", "ANALYSIS"))
+        self.call("journal_undo", id=r["journal_id"])
+        self.assertEqual(str(func.getSignatureSource()), before)
+        again = self.call("set_signature", function=f["address"], signature="int jix_again(void *a)", source="agent-auto", only_if_default=True)
+        self.addCleanup(lambda: self.call("journal_undo", id=again["journal_id"]))
+
+    def test_retype_refuses_a_type_of_a_different_size(self):
+        f = self.a_function(min_size=80)
+        code = self.call("decompile", function=f["address"], no_cache=True)["code"]
+        refused = False
+        for var in dict.fromkeys(re.findall(r"\b([iu]Var\d+|param_\d+|local_[0-9a-f]+)\b", code)):
+            try:
+                done = self.call("retype_variable", function=f["address"], variable=var, type="char", source="user")
+            except P.BridgeError as e:
+                if e.code == P.INVALID_PARAMS and "same size" in e.message:
+                    refused = True
+                    break
+                continue
+            self.call("journal_undo", id=done["journal_id"])
+            if done["old_type"] not in ("char", "uchar", "bool", "undefined1", "byte"):
+                self.fail(f"{var} was {done['old_type']} and was retyped to a 1-byte type without a complaint")
+        if not refused:
+            self.skipTest("no variable bigger than one byte was found in the first large function of this sample")
 
     def test_report_names_the_new_edit_kinds(self):
         f = self.a_function()

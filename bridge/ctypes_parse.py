@@ -94,6 +94,7 @@ def parse_type(text: str) -> TypeExpr:
     if any(d <= 0 or d > MAX_ARRAY for d in dims):
         raise ParseError(f"array size must be between 1 and {MAX_ARRAY}")
     t = re.sub(r"\[\d+\]", " ", t)
+    t = re.sub(r"(\*\s*)(?:(?:const|volatile|restrict|__restrict|__ptr64|__ptr32)(?![A-Za-z0-9_])\s*)+", r"\1", t)  # 'char * const'
     pointers = t.count("*")
     if re.search(r"\*\s*[A-Za-z0-9_]", t):
         raise ParseError(f"{t!r}: put the '*' after the type name, e.g. 'char *'")
@@ -139,8 +140,8 @@ def _split_type_and_name(text: str, what: str) -> tuple[str, str | None]:
         return t, None  # a single word: only a type
     head, word, arr = m.group(1).strip(), m.group(2), m.group(3)
     if not arr and (word.lower() in _BASE_KEYWORDS or word.lower() in _INT_SIZED
-                    or head.split()[-1].lower() in ("struct", "union", "enum")):
-        return t, None  # 'unsigned int', 'struct Foo': the last word is part of the type
+                    or all(w.lower() in _QUALIFIERS for w in head.replace("*", " ").split())):
+        return t, None  # 'unsigned int', 'struct Foo', 'const Foo': the last word is part of the type
     if arr:  # 'char buf[16]' as a parameter is a pointer; as a field it is an array, the caller decides
         head = head + arr
     return head, word

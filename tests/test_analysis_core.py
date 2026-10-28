@@ -459,5 +459,48 @@ class PeTest(unittest.TestCase):
         self.assertEqual((info["format"], info["machine"], info["image_base"]), ("PE32", "x86", 0x10000000))
 
 
+class RegressionTest(unittest.TestCase):
+    """Bugs found in review: each of these used to fail."""
+
+    def test_pointer_qualifiers_after_the_star_are_accepted(self):
+        for text in ("char * const", "char *const", "char * const volatile", "void *__ptr64"):
+            te = C.parse_type(text)
+            self.assertEqual(te.pointers, 1, text)
+        sig = C.parse_signature("int f(char * const p, const Foo, const struct Bar *q)")
+        self.assertEqual([(p.type.text(), p.name) for p in sig.params], [("char *", "p"), ("Foo", None), ("Bar *", "q")])
+        self.assertEqual(C.parse_fields("char * const next")[0].type.pointers, 1)
+
+    def test_a_pointer_star_glued_to_a_name_is_still_refused(self):
+        with self.assertRaises(C.ParseError):
+            C.parse_type("char *p")
+
+    def test_a_number_with_a_leading_zero_does_not_crash_the_call_assessment(self):
+        self.assertEqual(T._literal_number("08"), 8)
+        self.assertEqual(T._literal_number("0x10"), 16)
+        self.assertEqual(T._literal_number("(uint)010"), 10)
+        a = T.assess_call(T.DANGEROUS["memcpy"], ["dst", "src", "08"])
+        self.assertIn("constant size 8", a["why"])
+
+    def test_all_digits_is_decimal_even_with_a_leading_zero(self):
+        self.assertEqual(T.parse_int("010"), 10)
+        self.assertEqual(T.parse_int("10"), 10)
+        self.assertEqual(T.parse_int("0x10"), 16)
+        self.assertEqual(T.parse_int("9e3779b9"), 0x9E3779B9)  # a bare hex number still works
+        self.assertEqual(T.parse_int("-1"), 0xFFFFFFFFFFFFFFFF)
+
+    def test_c99_swprintf_with_a_size_is_not_flagged_as_a_variable_format(self):
+        a = T.assess_call(T.DANGEROUS["swprintf"], ["buf", "10", 'L"%s"', "x"])
+        self.assertEqual(a["risk"], 0, a)
+        old = T.assess_call(T.DANGEROUS["swprintf"], ["buf", "fmt", "x"])  # the two-argument form with a variable format
+        self.assertEqual(old["risk"], 3, old)
+
+    def test_reachable_is_not_truncated_when_everything_reachable_was_visited(self):
+        edges = {1: [2], 2: [1]}
+        self.assertFalse(G.reachable(1, nbrs(edges), max_depth=1)["truncated"])
+        chain = {1: [2], 2: [3], 3: []}
+        r = G.reachable(1, nbrs(chain), max_depth=1)
+        self.assertEqual((r["truncated"], r["reason"]), (True, "depth limit"))  # 3 really was left unexplored
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -232,7 +232,10 @@ _NUM = re.compile(r"^\(?\s*(?:\(\s*[A-Za-z_][\w\s\*]*\)\s*)?(0x[0-9a-fA-F]+|\d+)
 
 def _literal_number(arg: str) -> int | None:
     m = _NUM.match(arg.strip())
-    return int(m.group(1), 0) if m else None
+    if not m:
+        return None
+    digits = m.group(1)
+    return int(digits, 16) if digits[:2].lower() == "0x" else int(digits, 10)  # not base 0: '08' would raise
 
 
 def _is_string_literal(arg: str) -> bool:
@@ -262,6 +265,10 @@ def assess_call(rule: Rule, args: list[str]) -> dict:
         risk, why = 0, ["source is a string literal"]
     if fmt_i is not None and fmt_i < len(args):
         fmt = args[fmt_i]
+        if (not _is_string_literal(fmt) and fmt_i + 1 < len(args) and _literal_number(fmt) is not None
+                and _is_string_literal(args[fmt_i + 1])):
+            # C99 swprintf(buf, count, fmt, ...): the second argument is the buffer size, so this call is bounded
+            return {"risk": 0, "why": "constant format string with a size limit"}
         if not _is_string_literal(fmt):
             risk = 3
             why.append(f"format string is not a constant ({_short(fmt)})")
@@ -331,13 +338,16 @@ BYTE_PRESETS: dict[str, list[tuple[str, bytes]]] = {
 def parse_int(text: str) -> int:
     """'0x9e3779b9', '2654435769', '-1' -> int (negative values are taken as 64-bit two's complement)."""
     t = text.strip().replace("_", "")
-    try:
-        v = int(t, 0)
-    except ValueError:
-        if re.fullmatch(r"[0-9a-fA-F]+", t):
-            v = int(t, 16)  # a bare hex number such as 9e3779b9
-        else:
-            raise ValueError(f"not a number: {text!r}")
+    if re.fullmatch(r"-?\d+", t):
+        v = int(t, 10)  # all digits is decimal, also with a leading zero ('010' is ten)
+    else:
+        try:
+            v = int(t, 0)
+        except ValueError:
+            if re.fullmatch(r"[0-9a-fA-F]+", t):
+                v = int(t, 16)  # a bare hex number such as 9e3779b9
+            else:
+                raise ValueError(f"not a number: {text!r}")
     if v < 0:
         v &= 0xFFFFFFFFFFFFFFFF
     if v > 0xFFFFFFFFFFFFFFFF:

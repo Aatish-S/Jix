@@ -146,7 +146,7 @@ def reachable(root: Node, neighbors: Neighbors, max_depth: int = 6, max_nodes: i
             break
         frontier = nxt
     else:
-        if frontier and any(True for n in frontier for _ in neighbors(n)):
+        if frontier and any(m not in depth for n in frontier for m in neighbors(n)):  # something really was left unexplored
             reason = "depth limit"
     return {"order": order, "depth": depth, "parent": parent, "truncated": bool(reason), "reason": reason}
 

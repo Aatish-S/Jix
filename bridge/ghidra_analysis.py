@@ -344,12 +344,13 @@ class AnalysisMixin:
 
     def _expand_stubs(self, sites: list, depth: int = 0) -> list:
         """A reference that sits in a stub (``jmp [import]``) is really a reference from whoever calls the stub."""
-        out = []
+        out, seen = [], set()
         for site, fn in sites:
-            if fn.isThunk() and depth < 4:
-                out.extend(self._expand_stubs(self._raw_sites_to_function(fn), depth + 1))
-            else:
-                out.append((site, fn))
+            # a stub is usually referenced twice (by the import table entry and by its own jump): count each place once
+            for s, f in (self._expand_stubs(self._raw_sites_to_function(fn), depth + 1) if fn.isThunk() and depth < 4 else [(site, fn)]):
+                if s not in seen:
+                    seen.add(s)
+                    out.append((s, f))
         return out
 
     def _call_sites_of_symbol(self, sym: Any) -> list:
@@ -698,7 +699,7 @@ class AnalysisMixin:
                 it = dtm.getAllDataTypes()
                 for dt in it:
                     n = str(dt.getName())
-                    if low in n.lower() or n.lower() in low:
+                    if low in n.lower() or (len(n) >= 4 and n.lower() in low):  # 'PE' is inside 'nosuchtype' but no help
                         names.add(n)
                     if len(names) >= 8:
                         break
@@ -843,11 +844,12 @@ class AnalysisMixin:
                     raise P.BridgeError(P.INVALID_PARAMS, f"needs approval: {func.getName()} already has a signature set by hand or by import ({src})")
             at = _hex(func.getEntryPoint().getOffset())
             old = self._signature_text(func)
+            before = str(func.getSignatureSource())  # undo puts this back, so an undone edit leaves the function "automatic" again
             ids: list = []
 
             def apply():
                 self._apply_signature(func, sig)
-                ids.append(self._journal_add("set_signature", at, old, self._signature_text(func), source))
+                ids.append(self._journal_add("set_signature", at, old, self._signature_text(func), source, {"signature_source": before}))
 
             self._transact("Jix: set function signature", apply)
             saved = self._after_write()
@@ -872,6 +874,10 @@ class AnalysisMixin:
         old = str(target.getDataType().getDisplayName())
         if expect is not None and old.replace(" ", "") != expect.replace(" ", ""):
             raise P.BridgeError(P.INVALID_PARAMS, f"the variable is now {old}, not {expect}; its type was changed again")
+        want, have = int(self._resolve_type(te).getLength()), int(target.getSize())
+        if have > 0 and want != have:  # a different size would move the storage of a parameter and break the calling layout
+            raise P.BridgeError(P.INVALID_PARAMS, f"{te.text()} is {want} bytes but {var} is {have} bytes ({old}); the new type must "
+                                                  "have the same size (use a pointer, or a type of that size)")
         ids: list = []
 
         def apply():
@@ -985,8 +991,12 @@ class AnalysisMixin:
             except C.ParseError as e:
                 raise P.BridgeError(P.INVALID_PARAMS, f"cannot restore the old signature {entry['old']!r} automatically: {e}")
 
+            was = (entry.get("extra") or {}).get("signature_source")
+
             def revert():
                 self._apply_signature(func, sig)
+                if was in ("DEFAULT", "ANALYSIS"):  # applying a prototype marks it hand-set; it was not before
+                    func.setSignatureSource(self._SourceType.valueOf(was))
                 self._mark_undone(journal, entry)
 
             self._transact("Jix: undo signature", revert)

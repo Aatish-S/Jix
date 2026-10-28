@@ -335,7 +335,8 @@ def r_edits(r: dict) -> str:
 
 
 def r_undo(r: dict) -> str:
-    return f"Undid edit #{r.get('id')} ({r.get('kind')} at {r.get('address')}); restored {clean(r.get('restored'), 100)!r}." + _unsaved(r)
+    where = f" at {r.get('address')}" if r.get("address") else ""  # a created structure has no address
+    return f"Undid edit #{r.get('id')} ({r.get('kind')}{where}); restored {clean(r.get('restored'), 100)!r}." + _unsaved(r)
 
 
 def r_report(r: dict) -> str:
