@@ -27,6 +27,7 @@ from typing import Any, BinaryIO
 from . import protocol as P
 from .mcp_tools import (EDIT_ALL, EDIT_LEVELS, EDIT_SAFE, MAX_TEXT, NEEDS_LLM, Param, Tool, ToolError, allowed, build_tools,
                         clean, clip, r_program_info)
+from . import mcp_extras as X
 from .server import is_loopback
 
 log = logging.getLogger("bridge.mcp")
@@ -201,7 +202,8 @@ class McpServer:
             self.initialized = True
             return {
                 "protocolVersion": wanted if wanted in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[0],
-                "capabilities": {"tools": {"listChanged": False}},
+                "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False, "subscribe": False},
+                                 "prompts": {"listChanged": False}},
                 "serverInfo": {"name": "jix", "title": "Jix (Ghidra analysis)", "version": VERSION},
                 "instructions": INSTRUCTIONS,
             }
@@ -209,6 +211,16 @@ class McpServer:
             return {}
         if method.startswith("notifications/"):
             return None  # initialized, cancelled, ...: nothing to do
+        if method == "resources/list":
+            return {"resources": X.list_resources()}
+        if method == "resources/templates/list":
+            return {"resourceTemplates": []}
+        if method == "resources/read":
+            return X.read_resource(self.caller, params.get("uri"))
+        if method == "prompts/list":
+            return {"prompts": X.list_prompts()}
+        if method == "prompts/get":
+            return X.get_prompt(params.get("name"), params.get("arguments"))
         if method == "tools/list":
             return {"tools": self.tool_list()}
         if method == "tools/call":

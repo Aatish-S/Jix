@@ -543,6 +543,27 @@ static void test_agent_analysis_tools(void)
     CHECK(prep("get_pe_info", "{}", &method, &params, err, sizeof err) == 0 && cJSON_IsObject(cJSON_GetObjectItem(params, "arguments")));
     cJSON_Delete(params);
 
+    /* the driver tools run through tool_call too, read-only, with their own arguments */
+    {
+        static const char *const drv[] = {"decode_ioctl", "find_ioctls", "find_function_tables"};
+        for (i = 0; i < 3; i++) {
+            const AgentTool *tl = agent_tool_find(drv[i]);
+            CHECK(tl != NULL && tl->writes == 0);
+            CHECK(prep(drv[i], "{\"value\":\"0x222004\",\"device_type\":\"0x18\",\"min_confidence\":\"possible\",\"kind\":\"indexed\"}",
+                       &method, &params, err, sizeof err) == 0);
+            CHECK(strcmp(method, "tool_call") == 0 && strcmp(cJSON_GetObjectItem(params, "tool")->valuestring, drv[i]) == 0);
+            CHECK(cJSON_GetObjectItem(params, "source") == NULL);
+            if (i == 0) CHECK(!strcmp(cJSON_GetObjectItem(cJSON_GetObjectItem(params, "arguments"), "value")->valuestring, "0x222004"));
+            if (i == 1) CHECK(!strcmp(cJSON_GetObjectItem(cJSON_GetObjectItem(params, "arguments"), "min_confidence")->valuestring, "possible"));
+            if (i == 2) CHECK(!strcmp(cJSON_GetObjectItem(cJSON_GetObjectItem(params, "arguments"), "kind")->valuestring, "indexed"));
+            cJSON_Delete(params);
+        }
+        /* required arguments are checked by the bridge, as for every tool_call tool: the empty call passes through untouched */
+        CHECK(prep("decode_ioctl", "{}", &method, &params, err, sizeof err) == 0);
+        CHECK(cJSON_IsObject(cJSON_GetObjectItem(params, "arguments")) && cJSON_GetObjectItem(cJSON_GetObjectItem(params, "arguments"), "value") == NULL);
+        cJSON_Delete(params);
+    }
+
     args = cJSON_Parse("{\"function\":\"0x1000\",\"signature\":\"int f(void *ctx)\"}");
     agent_describe(agent_tool_find("set_function_signature"), args, desc, sizeof desc);
     CHECK(strstr(desc, "0x1000") && strstr(desc, "int f(void *ctx)") && strstr(desc, "signature"));
@@ -600,7 +621,7 @@ static void test_agent_core(void)
     int n;
 
     /* the registry: every schema is valid JSON, names are unique, only the three edit tools need approval */
-    CHECK(agent_tool_count() == 30);
+    CHECK(agent_tool_count() == 33);
     for (i = 0; i < agent_tool_count(); i++) {
         const AgentTool *tl = agent_tool_at(i);
         cJSON *schema = cJSON_Parse(tl->schema);
@@ -612,7 +633,7 @@ static void test_agent_core(void)
     CHECK(writes == 6 && agent_tool_find("rename_function")->writes && agent_tool_find("set_comment")->writes);
     CHECK(!agent_tool_find("get_function_code")->writes && agent_tool_find("run_shell") == NULL);
     tools = agent_tools_json();
-    CHECK(cJSON_GetArraySize(tools) == 30);
+    CHECK(cJSON_GetArraySize(tools) == 33);
     t = cJSON_GetArrayItem(tools, 0);
     CHECK(strcmp(cJSON_GetObjectItem(t, "type")->valuestring, "function") == 0);
     CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(t, "function"), "parameters") != NULL);
@@ -1075,6 +1096,59 @@ static void test_bookmarks(void)
     CHECK(!strcmp(name, "bookmarks-program.json"));
 }
 
+static void test_settings_api_key(void)
+{
+    Settings a, b;
+    char path[64], *text;
+    FILE *f;
+    long n;
+
+    settings_defaults(&a);
+    snprintf(a.llm.api_key, sizeof a.llm.api_key, "sk-secret-123");
+    snprintf(path, sizeof path, "settings_key_%d.json", (int)(size_t)&a % 9973);
+    CHECK(settings_save(&a, path) == 0);
+    f = fopen(path, "rb");
+    fseek(f, 0, SEEK_END);
+    n = ftell(f);
+    fseek(f, 0, SEEK_SET);
+    text = (char *)calloc((size_t)n + 1, 1);
+    CHECK(fread(text, 1, (size_t)n, f) == (size_t)n);
+    fclose(f);
+#ifdef _WIN32
+    CHECK(strstr(text, "sk-secret-123") == NULL); /* sealed: the key is not in the file */
+    CHECK(strstr(text, "api_key_dpapi") != NULL);
+#else
+    CHECK(strstr(text, "sk-secret-123") != NULL); /* no DPAPI here: stored as before */
+#endif
+    free(text);
+    settings_defaults(&b);
+    CHECK(settings_load(&b, path) == 0);
+    CHECK(!strcmp(b.llm.api_key, "sk-secret-123")); /* either way it comes back */
+
+    /* an older file with a plain key is still read; a damaged sealed key is ignored rather than used */
+    f = fopen(path, "wb");
+    fputs("{\"llm\":{\"api_key\":\"legacy-key\"}}", f);
+    fclose(f);
+    settings_defaults(&b);
+    CHECK(settings_load(&b, path) == 0 && !strcmp(b.llm.api_key, "legacy-key"));
+    f = fopen(path, "wb");
+    fputs("{\"llm\":{\"api_key\":\"plain\",\"api_key_dpapi\":\"zz-not-hex\"}}", f);
+    fclose(f);
+    settings_defaults(&b);
+    CHECK(settings_load(&b, path) == 0 && !strcmp(b.llm.api_key, "plain"));
+    f = fopen(path, "wb");
+    fputs("{\"llm\":{\"api_key_dpapi\":\"00112233\"}}", f);
+    fclose(f);
+    settings_defaults(&b);
+    CHECK(settings_load(&b, path) == 0 && b.llm.api_key[0] == '\0'); /* a blob that does not open gives no key */
+
+    settings_defaults(&a); /* no key: nothing sealed, nothing stored */
+    CHECK(settings_save(&a, path) == 0);
+    settings_defaults(&b);
+    CHECK(settings_load(&b, path) == 0 && b.llm.api_key[0] == '\0');
+    remove(path);
+}
+
 int main(void)
 {
     test_textview();
@@ -1085,6 +1159,7 @@ int main(void)
     test_overflow_parse_and_annotate();
     test_workspace();
     test_settings();
+    test_settings_api_key();
     test_probe_paths();
     test_highlight_find();
     test_bridge_proc();

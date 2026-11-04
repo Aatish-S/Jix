@@ -51,7 +51,7 @@ opens files inside the workspace folder. `py -m bridge path\to\x.dll` still work
 - *Connections* - Ghidra bridge host/port, and the model server: **Ollama**, **LM Studio** (OpenAI-compatible, default
   port 1234) or a **custom** OpenAI-compatible server (host, port, path, optional API key). **Test connection** checks
   the bridge, and for the model server fetches its model list so you can click a model to use it. Only loopback
-  addresses are accepted (decompiled code never leaves the machine). The API key is stored unencrypted.
+  addresses are accepted (decompiled code never leaves the machine). The API key is stored sealed with Windows DPAPI (readable only by your Windows account on this machine); older plain-text files are read and rewritten sealed.
 - *Tools* - up to 4 external programs for the Tools menu, e.g. `notepad.exe {code}`. Placeholders: `{file}` (open
   program), `{code}` (shown code, written to a temp file), `{func}`, `{addr}`.
 - *Editor* - zoom, line numbers, syntax highlighting.
@@ -80,6 +80,24 @@ in-app agent (`src/agent.c`) offers the same 13 tools through the bridge's `tool
 the MCP server; the three edits ask for your approval first), and the **Analyze** menu runs PE facts, the memory map, the
 risky-call scan and the crypto scans in one click and prints them in the AI pane. **View > Animations** turns the moving
 gradient, pulses and start-up fade off.
+
+## Name a whole program: auto-annotation
+
+**Analyze > Auto-annotate unnamed functions** names and summarises every function that still has a generated name, **callees
+before callers**, so each prompt can say what the functions below it already do. Progress and the latest names update live; every
+change is journaled (source `agent-auto`) and undoable; *dry run* proposes without touching the program; *resume* continues a
+stopped run. The same engine runs from a script (`python -m bridge.annotate_cli ...`) and from MCP clients (`auto_annotate`,
+`get_annotation_queue`). How it works and how to tune it: [docs/annotation.md](docs/annotation.md).
+
+**Is it any good?** The evaluation harness strips a program that has real names, lets the annotator name it again in dry-run mode,
+and scores each proposal against the truth (exact / equivalent / partial, calibration of the model's confidence, accuracy by call depth,
+against a no-model baseline), then compares two runs with a significance check. A small real PE corpus is included
+(`eval_corpus/`). See [docs/evaluation.md](docs/evaluation.md).
+
+**Drivers and printer drivers**: *Analyze > Find I/O control codes*, *Find function-pointer tables* (vtables, dispatch tables, DRVFN-style
+`(index, function)` tables), and `python -m bridge.diffing` to carry names from one build of a driver to the next. See
+[docs/driver-tools.md](docs/driver-tools.md). **Bookmarks**: Ctrl+D marks the shown function; the *Marks* tab lists them (kept per
+program in `%APPDATA%\Jix`).
 
 ## AI agent (the model uses tools by itself)
 
@@ -225,7 +243,7 @@ packets, chunked encoding, plain-text fallback, errors and an unreachable servic
 ## Status / not yet verified
 - Reasoner `AirLLMBackend`: written against AirLLM's documented API, **never run** (no GPU/model here); everything else in
   the pipeline is tested with a mock backend. Pin and verify the airllm/transformers versions on your machine.
-- Orchestrator is not yet wired into the UI (needs a worker thread).
+- Orchestrator is not yet wired into the UI (needs a worker thread, and libcurl for Windows in the exe build).
 - Agent: the loop, tools and approvals are tested against scripted models in both the Ollama and the OpenAI/LM Studio dialect
   (history validity is checked server-side), and the bridge tools run against a real Ghidra
   (`.venv\Scripts\python -m unittest tests.test_ghidra_live`, skipped when PyGhidra/Ghidra are absent). A real LLM driving it
@@ -238,5 +256,8 @@ packets, chunked encoding, plain-text fallback, errors and an unreachable servic
   tests (`tests/test_ghidra_analysis_live.py`) that have not been run yet; see HANDOFF.md.
 - UI: verified under Wine + Xvfb with fake services (full select -> analyse -> inject flow), not yet on native
   Windows 11 or with a real model. Expect to tune fonts/layout and prompts (model quality is unmeasured).
-- Possible next steps: auto-launch the bridge, rename-in-Ghidra write-back, xref/call-graph context for the model,
-  token-by-token tool-argument streaming.
+- Batch annotation, the evaluation harness and the driver tools are tested against fakes (fake program, fake model server, fake
+  Ghidra object model) and the window was run under Wine against a fake bridge; none of it has run against a real Ghidra or a real
+  model yet. HANDOFF.md lists exactly what to run on the Windows machine.
+- Possible next steps: wire the orchestrator into the UI, COM interface recovery (known IIDs), feeding table/IOCTL context into the
+  annotation prompts, token-by-token tool-argument streaming.

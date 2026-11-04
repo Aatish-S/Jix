@@ -312,7 +312,7 @@ COUNTER_SCENARIOS = {"compact"}  # the history is rewritten mid-run, so turns ar
 SUMMARY_TEXT = "- Goal: find the header parser.\n- Looked at program info and function 0x1000 (returns 0x5a4d).\n- Nothing renamed yet."
 
 
-def check_agent_history(problems, body, openai, tools=30):
+def check_agent_history(problems, body, openai, tools=33):
     if "tools" in body:  # an agent turn is capped so that one runaway reply cannot run for half an hour
         cap = body.get("max_tokens") if openai else (body.get("options") or {}).get("num_predict")
         if cap != 3072:
@@ -374,7 +374,7 @@ class AgentModelHandler(socketserver.StreamRequestHandler):
         openai = "/api/chat" not in request_line
         srv = self.server
         srv.requests.append(body)
-        check_agent_history(srv.problems, body, openai, getattr(srv, "expected_tools", 30))
+        check_agent_history(srv.problems, body, openai, getattr(srv, "expected_tools", 33))
         srv.last_tools = [m["content"] for m in body["messages"] if m.get("role") == "tool"]
         script = AGENT_SCRIPTS[srv.scenario]
         if body["messages"][0]["content"].startswith("You compress the history"):
@@ -537,7 +537,7 @@ def main():
             srv.scenario, srv.requests, srv.problems, srv.last_tools = scenario, [], [], []
             rport, rsrv = 0, None
             if scenario.startswith("reasoner"):
-                srv.expected_tools = 31  # the 30 tools plus consult_reasoner
+                srv.expected_tools = 34  # the 33 tools plus consult_reasoner
                 if scenario == "reasoner":
                     rsrv = Tcp(("127.0.0.1", 0), AgentModelHandler)
                     rsrv.scenario, rsrv.requests, rsrv.problems, rsrv.last_tools = "reasoner-model", [], [], []

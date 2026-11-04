@@ -204,12 +204,16 @@ class AnnotateConfig:
             cur = getattr(cfg, k)
             try:
                 if isinstance(cur, bool):
-                    setattr(cfg, k, bool(v))
+                    setattr(cfg, k, v.strip().lower() in ("1", "true", "yes") if isinstance(v, str) else bool(v))
                 elif isinstance(cur, int):
                     setattr(cfg, k, int(v))
                 elif isinstance(cur, float):
                     setattr(cfg, k, float(v))
                 elif isinstance(cur, tuple):
+                    if not isinstance(v, (list, tuple)) or len(v) > 100000:
+                        raise ValueError("not a list")
+                    for x in v:
+                        int(str(x), 16)  # every entry must be a hex address: rejected now, not halfway through a run
                     setattr(cfg, k, tuple(str(x) for x in v))
                 elif k == "source" and v in ("user", "agent", "agent-auto"):
                     setattr(cfg, k, v)

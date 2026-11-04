@@ -31,7 +31,7 @@ def llm_from_params(raw: Any) -> LlmClient:
         if typ is None:
             continue
         try:
-            kw[k] = typ(v) if typ is not bool else bool(v)
+            kw[k] = (v.strip().lower() in ("1", "true", "yes") if isinstance(v, str) else bool(v)) if typ is bool else typ(v)
         except (TypeError, ValueError):
             raise P.BridgeError(P.INVALID_PARAMS, f"llm.{k} has the wrong type")
     kw.setdefault("model", "")

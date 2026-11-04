@@ -148,6 +148,25 @@ static const AgentTool TOOLS[] = {
      "Describe a data type by name: a structure's fields, an enum's values, a typedef's target. Check a type exists before using "
      "it in an edit.",
      "{\"type\":\"object\",\"properties\":{\"name\":{\"type\":\"string\"}},\"required\":[\"name\"]}", 0},
+    {"decode_ioctl",
+     "Split a Windows I/O control code into device type, function code, transfer method and access. Needs no program.",
+     "{\"type\":\"object\",\"properties\":{\"value\":{\"type\":\"string\",\"description\":\"0x... or decimal\"}},"
+     "\"required\":[\"value\"]}",
+     0},
+    {"find_ioctls",
+     "Find I/O control codes used as constants, grouped by value with where each is used, and the functions that use the most "
+     "distinct codes (a driver's request dispatchers). Documented codes and vendor-range codes by default; pass device_type "
+     "(e.g. 0x18 printer) with min_confidence=possible for smaller codes of that device type.",
+     "{\"type\":\"object\",\"properties\":{\"function\":{\"type\":\"string\",\"description\":\"only inside this function\"},"
+     "\"device_type\":{\"type\":\"string\",\"description\":\"e.g. 0x18\"},\"min_confidence\":{\"type\":\"string\",\"enum\":"
+     "[\"known\",\"likely\",\"possible\"]}," LIMIT_PROP("60") "}}",
+     0},
+    {"find_function_tables",
+     "Find tables of function pointers in the data: vtables, COM interfaces, dispatch and callback tables, and (index, function) "
+     "tables such as a driver's DRVFN array, with the entries by slot and where each table is referenced from.",
+     "{\"type\":\"object\",\"properties\":{\"kind\":{\"type\":\"string\",\"enum\":[\"any\",\"pointers\",\"indexed\"]},"
+     "\"min_length\":{\"type\":\"integer\"}," LIMIT_PROP("25") "}}",
+     0},
     {"set_function_signature",
      "Give a function a proper prototype so its code reads well, e.g. 'int __stdcall f(void *ctx, char *buf, uint len)'. The "
      "name in it is ignored. The user must approve.",
@@ -171,7 +190,8 @@ static const AgentTool TOOLS[] = {
 /* The tools that run through the bridge's tool_call and come back as ready-made text. */
 static const char *const TEXT_TOOLS[] = {"find_call_paths", "get_call_tree", "reachable_imports", "scan_dangerous_calls",
                                          "search_code", "find_constants", "find_bytes", "get_memory_map", "get_pe_info",
-                                         "get_type", "set_function_signature", "create_struct", "retype_variable"};
+                                         "get_type", "set_function_signature", "create_struct", "retype_variable",
+                                         "decode_ioctl", "find_ioctls", "find_function_tables"};
 
 static int is_text_tool(const char *name)
 {
@@ -193,7 +213,8 @@ static const char SYSTEM_PROMPT[] =
     "the user's approval, so explain briefly why.\n"
     "- For questions about the whole program use the analysis tools instead of reading many functions: reachable_imports (what "
     "can this entry point do?), find_call_paths (can A reach B?), scan_dangerous_calls, find_constants / find_bytes (crypto), "
-    "get_pe_info / get_memory_map. Fix types with set_function_signature, create_struct and retype_variable (the user approves "
+    "get_pe_info / get_memory_map; for drivers find_ioctls (control codes and their dispatcher) and find_function_tables (vtables, dispatch "
+    "tables). Fix types with set_function_signature, create_struct and retype_variable (the user approves "
     "each).\n"
     "- Keep notes: once you know what a function does, save a one-line summary with save_note (its address and the text). "
     "Before reading a function, check get_notes: a saved summary may already answer the question.\n"

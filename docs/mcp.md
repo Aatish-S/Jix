@@ -83,6 +83,36 @@ round trips, and the scans give the same answer every time (no model involved).
 | `get_pe_info` | PE headers: DLL/EXE, machine, subsystem, ASLR/DEP/CFG, sections, directories, version strings (company, product, original file name), PDB path, signed/.NET, packer-style warnings. |
 | `get_type(name)` | Layout of a structure, an enum's values, a typedef's target. |
 
+### Driver tools
+
+| Tool | Question it answers |
+|---|---|
+| `decode_ioctl(value)` | What are the device type, function code, method and access of this I/O control code? Works with no program open. |
+| `find_ioctls(function?, device_type?, min_confidence?)` | Which I/O control codes does the program use, where, and which function dispatches on the most of them? |
+| `find_function_tables(kind?, min_length?)` | Where are the vtables, dispatch tables and `(index, function)` tables, and what does each slot hold? |
+
+Details: [driver-tools.md](driver-tools.md).
+
+### Naming a whole program
+
+| Tool | Level | Notes |
+|---|---|---|
+| `get_annotation_queue(count?, min_size?, include_named?)` | read-only | The next functions to understand, **callees first**, each with what the functions it calls are already known to do. Work through it with `analyze_function`, `save_note` and `rename_function`; functions with a saved summary drop out. |
+| `auto_annotate(max_functions?, min_size?, dry_run?, comments?, resume?)` | `safe`, and only when the server has a model (`--llm-model`) | Starts a background run that names unnamed functions with the server's own local model, leaf-first. `dry_run` proposes only. It never renames functions that already have a real name, whatever the client asks. |
+| `auto_annotate_status(results?, last?)` | read-only | Progress, counts, the latest names. |
+| `auto_annotate_stop` | notes | Stops the run; what was done stays and can be undone. |
+
+Start the server with a model to enable `auto_annotate`:
+`python jix_mcp.py --workspace D:\bins --llm-model qwen2.5-coder-14b --llm-dialect openai --llm-port 1234` (`--llm-dialect ollama`
+for Ollama; the model host must be this machine). Details: [annotation.md](annotation.md).
+
+## Resources and prompts
+
+**Resources** (`resources/list`, `resources/read`): `jix://report` (Markdown report of the open program), `jix://notes` (saved
+summaries and notes), `jix://edits` (the edit history). **Prompts** (`prompts/list`, `prompts/get`) are ready-made workflows that
+name the tools to use, in order: `triage_binary(focus?)`, `name_functions(count?)`, `audit_dangerous_calls(category?)`,
+`map_driver_handlers`.
+
 Call-graph tools follow **direct calls only**: calls through function pointers, vtables and callbacks are not visible, and the
 answers say so. Stub functions that only jump to another function (typical import thunks) are transparent. Every scan has a time
 budget and says when it stopped early and how to continue.

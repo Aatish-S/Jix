@@ -17,7 +17,7 @@ all: build/jix.exe
 build/jix.exe: $(SRCS) $(wildcard src/*.h) third_party/nuklear.h third_party/nuklear_gdi.h
 	@mkdir -p build
 	$(WINCC) $(CFLAGS) -Wno-unused-function -Wno-implicit-fallthrough -Wno-sign-compare $(INC) $(SRCS) -o $@ \
-		-mwindows -lws2_32 -lgdi32 -lmsimg32 -luser32 -lcomdlg32 -lshell32 -lole32
+		-mwindows -lws2_32 -lgdi32 -lmsimg32 -luser32 -lcomdlg32 -lshell32 -lole32 -lcrypt32
 
 # Reasoner -> Coder pipeline CLI (needs libcurl: apt install libcurl4-openssl-dev, or MSYS2 mingw-w64-x86_64-curl)
 build/orch_cli: tools/orch_cli.c src/orchestrator.c src/netio.c src/mcp.c src/jsonrpc.c src/analysis.c third_party/cJSON.c $(wildcard src/*.h)

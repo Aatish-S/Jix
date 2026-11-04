@@ -1,0 +1,36 @@
+name: release
+# Tag a version (git tag v0.2.0 && git push --tags) to publish a Windows zip: jix.exe, the Python bridge, docs and the sample
+# evaluation corpus. The Python tests run first, so a broken tag is not released.
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with: { python-version: "3.12" }
+      - run: sudo apt-get update && sudo apt-get install -y mingw-w64 libcurl4-openssl-dev
+      - run: pip install fastapi uvicorn httpx pydantic
+      - name: Tests
+        run: |
+          python -m unittest discover -s tests
+          python tests/run_c_tests.py
+      - run: make
+      - name: Package
+        run: |
+          set -e
+          name="jix-${GITHUB_REF_NAME}-win64"
+          mkdir -p "dist/$name"
+          cp build/jix.exe README.md requirements.txt start_bridge.bat start_mcp.bat jix_mcp.py "dist/$name/"
+          cp -r bridge docs eval_corpus "dist/$name/"
+          find "dist/$name" -name __pycache__ -type d -prune -exec rm -rf {} +
+          (cd dist && zip -qr "$name.zip" "$name")
+          sha256sum "dist/$name.zip" > "dist/$name.zip.sha256"
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/*.zip dist/*.sha256 --title "$GITHUB_REF_NAME" --generate-notes

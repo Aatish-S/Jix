@@ -1,94 +1,82 @@
-# Handoff: deeper-analysis and type tools
+# Handoff: auto-annotation, evaluation harness, driver tools, UI
 
-Written in a cloud session with no Ghidra, so the Ghidra-facing parts are **untested against a real Ghidra**. Everything
-else was run. Please run the verification below on the Windows machine before merging.
+Written in a cloud session with **no Ghidra and no model**. Everything here was run against fakes: an in-memory program that
+enforces the real backend's rules, fake model servers (Ollama and OpenAI dialects), a fake of Ghidra's object model, and, for the
+window, `jix.exe` under Wine against a fake bridge. Nothing has touched a real Ghidra or a real LLM. The checklist below is what to run
+on the Windows machine.
 
 ## What was added
 
-13 MCP tools (all in the stdio MCP server; documented in `docs/mcp.md`):
-
-| Group | Tools | Edit level |
+| Area | Files | Notes |
 |---|---|---|
-| Call graph | `find_call_paths`, `get_call_tree`, `reachable_imports` | read-only |
-| Scans | `scan_dangerous_calls`, `search_code`, `find_constants`, `find_bytes` | read-only |
-| Program facts | `get_memory_map`, `get_pe_info`, `get_type` | read-only |
-| Type edits | `set_function_signature`, `create_struct` | `--edits safe` (signature only if still automatic) |
-| | `retype_variable` | `--edits all` |
+| Batch annotation | `bridge/autoannotate.py`, `annotate_service.py`, `annotate_cli.py`, `llm_client.py`, `naming.py` | Callees-first planner (iterative Tarjan), prompts with callee summaries, validated apply, dry run, resume, cancel, background job. Docs: `docs/annotation.md` |
+| Evaluation | `bridge/evaluation/` (`truth`, `metrics`, `runner`, `report`, CLI), `eval_corpus/`, `tools/make_eval_corpus.py` | Answer key from JSON / nm / ELF / MSVC map / live program; grades, calibration, depth/size buckets, paired comparison with bootstrap CI. Docs: `docs/evaluation.md` |
+| Driver tools | `bridge/ioctl.py`, `tables.py`, `diffing.py`; adapters in `ghidra_analysis.py` | `decode_ioctl`, `find_ioctls`, `find_function_tables`, `call_graph`, `function_fingerprints`; cross-build matching CLI. Docs: `docs/driver-tools.md` |
+| MCP | `mcp_tools.py`, `mcp_server.py`, `mcp_extras.py` | Tools `auto_annotate*`, `get_annotation_queue`, driver tools; resources (`jix://report|notes|edits`); four prompts; `--llm-*` flags |
+| In-app agent | `src/agent.c` | +3 tools (33 total) |
+| Window | `src/main.c`, `annotate_ui.c`, `bookmarks.c` | Auto-annotate window with live progress, bookmarks (Ctrl+D, Marks tab, context menu), Analyze menu: IOCTLs, tables, imports, strings, call tree, reachable imports, hex dump |
+| Security | `src/settings.c` | API key sealed with DPAPI on Windows; old plain files still read |
+| Build / CI | `.github/workflows/ci.yml`, `release.yml`, `Makefile` | Python tests also on Windows; tag `v*` publishes a zip; `-lcrypt32` |
+| Fixes | `bridge/workspace.py`, tests | Backslash is a path separator on every OS; `-lm` for C tests; a racy test fixed |
 
-Type edits are written to the existing edit journal and undone by the existing `undo_edit` / `journal_undo`.
+## What was verified here
 
-### Files
+- `python -m unittest discover -s tests`: 325 tests, 59 skipped (they need Ghidra/Windows). `python tests/run_c_tests.py` (ASan/UBSan),
+  `tests/run_orch_tests.py`: all pass. `make` cross-compiles `jix.exe` with no warnings from new code.
+- `jix.exe` under Wine + Xvfb against `tools/demo_stack.py` (real `ProgramManager`/`BridgeServer`, fake program and model): opened the
+  Auto-annotate window, ran 25 functions with live progress, the list reloaded with the new names; Ctrl+D bookmarks, the Marks tab and
+  the bookmark file; the new Analyze menu. The C unit tests were also built for Windows and run under Wine, which exercised the real
+  DPAPI path (key absent from the file, round-trips).
+- The evaluation corpus: `tests/test_eval_corpus.py` proves the stripped PE has no symbols or names and that the code at every
+  answer-key address is byte-identical in the symbols build.
 
-New (pure Python, no Ghidra): `bridge/graph.py` (BFS paths, call tree, reachability), `bridge/triage.py` (API categories,
-dangerous-call rules and argument assessment, constant/byte presets, pattern parsing, entropy), `bridge/ctypes_parse.py`
-(type / prototype / struct-field parsing and layout), `bridge/pe.py` (PE header, sections, directories, version info, PDB path).
+## Please run on the Windows machine
 
-New (needs Ghidra): `bridge/ghidra_analysis.py` (`AnalysisMixin`, mixed into `GhidraBackend`).
-
-Changed: `bridge/ghidra_backend.py` (mixin, `methods()`, undo of the three new edit kinds, report labels, cache clearing after
-edits), `bridge/workspace.py` (new methods routed to the open program), `bridge/mcp_tools.py` (tool definitions and
-renderers), `bridge/mcp_server.py` (edit policy for `set_function_signature`, instructions text), `README.md`,
-`docs/mcp.md`.
-
-Tests: `tests/test_analysis_core.py` (46 tests), `tests/test_analysis_adapter.py` (22, fake Ghidra object model),
-new class `AnalysisToolsTest` in `tests/test_mcp_server.py`, and `tests/test_ghidra_analysis_live.py` (17, real Ghidra).
-
-## Verified in the cloud session
-
-- `python -m unittest tests.test_analysis_core tests.test_analysis_adapter tests.test_mcp_server` : all pass (46 + 22 + 48).
-- The whole Python suite (`python -m unittest discover -s tests`): 189 tests, 53 skipped (they need Ghidra/Windows).
-  `test_reasoner` could not be imported (no `fastapi` installed in the cloud session; unrelated). `test_workspace.
-  test_path_must_stay_inside_workspace` fails on Linux **with or without these changes** (it feeds a backslash path).
-- Not run: the C build / C tests (`make test`), any Ghidra code, any real model.
-
-## Please verify on the Windows machine
-
-1. `.venv\Scripts\python -m unittest tests.test_ghidra_analysis_live -v` : the important one. It copies
-   `hostname.exe` into a scratch workspace; set `JIX_SAMPLE` to a printer DLL (or any other PE) to test on your own binary.
-   Anything failing here is most likely one of the Ghidra API calls listed below.
-2. `.venv\Scripts\python -m unittest tests.test_ghidra_live tests.test_mcp_live -v` : make sure nothing existing regressed
-   (the backend base class and `journal_undo` were touched).
-3. `make test` : unchanged C code, but confirm.
-4. By hand through an MCP client (or `npx @modelcontextprotocol/inspector`): `get_pe_info`, `reachable_imports` on an entry
-   point, `find_call_paths` entry -> some import, `scan_dangerous_calls`, then `create_struct` + `retype_variable` +
-   `set_function_signature` + `undo_edit` on a scratch copy of a real binary.
+1. **The live Ghidra tests** (the ones that matter most): `.venv\Scripts\python -m unittest tests.test_ghidra_analysis_live -v`.
+   New in it: `call_graph` agrees with `function_refs`; `find_ioctls`, `function_tables`, `function_fingerprints`, `decode_ioctl`
+   run on a real PE; a dry-run annotation with a scripted model changes nothing. Then `tests.test_ghidra_live tests.test_mcp_live`
+   (nothing existing should regress) and `make test`.
+2. **A first real evaluation**, with your model: `python -m bridge.evaluation run --workspace eval_corpus --program printmon.exe
+   --truth eval_corpus/printmon.truth.json --llm-model <model> -o eval-out`. Read `eval-out/eval.md`. If `matched` is low, the image
+   base differs: `--truth-offset`. The numbers are the baseline every later change is compared to.
+3. **A dry-run annotation on a real driver** from the window (*Analyze > Auto-annotate*, tick *Dry run*), then a real run of ~25
+   functions, then *Edit > Undo Last Edit* a few times to check undo.
+4. `python -m bridge.diffing` on two builds of one DLL (`docs/driver-tools.md`), starting with `--dry-run`.
 
 ### Ghidra API calls written from the documentation and never executed
 
-If a live test fails, look here first (all in `bridge/ghidra_analysis.py`):
+(in addition to the list for the earlier analysis tools, all in `bridge/ghidra_analysis.py`)
 
-- `Function.getThunkedFunction(True)`, `getFunctionThunkAddresses(True)` (falls back to no argument)
-- `Memory.findBytes(start, end, bytes, masks, True, monitor)` and the `jpype.JArray(jpype.JByte)` conversion (`find_bytes`)
-- `DataTypeManager.findDataTypes(name, ArrayList)`, `BuiltInDataTypeManager.getDataTypeManager()` (type lookup)
-- `ApplyFunctionSignatureCmd(addr, FunctionDefinitionDataType, SourceType.USER_DEFINED).applyTo(program)`,
-  `FunctionDefinitionDataType.setArguments / setVarArgs / setCallingConvention`, `ParameterDefinitionImpl`
-- `HighFunctionDBUtil.updateDBVariable(symbol, None, dataType, source)` for retyping (rename already used the name form)
-- `StructureDataType(CategoryPath.ROOT, name, size)`, `replaceAtOffset`, `dtm.addDataType`, `dtm.remove(dt, monitor)`
-- `Function.getSignatureSource()` string values (`DEFAULT` / `ANALYSIS` are treated as "still automatic")
-- `Instruction.getScalar(i)`, `Scalar.getValue()` / `bitLength()` (`find_constants`)
+- `Program.getDefaultPointerSize()`, `Memory.getBlocks()` with `isInitialized/isExecute/isOverlay/getSize/getStart`, and `_read_mem` on whole
+  blocks (`function_tables`; a very large data block is skipped, up to 64 MB each).
+- `Instruction.getMnemonicString()`, `getReferencesFrom()`, `Listing.getDataAt()` and `Data.hasStringValue()` (`function_fingerprints`).
+- Instruction iteration `listing.getInstructions(True)` and `Scalar.getValue()/bitLength()` for 32-bit operands (`find_ioctls`; same pattern as
+  `find_constants`).
+- Every edit through the annotator saves the Ghidra project (`_save()` after each note/rename/comment): fine for hundreds of functions, check the
+  speed on thousands.
 
-### Behaviour worth a second look
+## Behaviour worth a second look
 
-- **Call graph** follows direct calls only (indirect calls through pointers/vtables are invisible) and treats import stubs
-  (`jmp [IAT]` thunks) as transparent. On a real PE check that `reachable_imports` and `get_callers` agree.
-- **`scan_dangerous_calls` risk scores** are heuristics from the decompiled call line (`bridge/triage.py`, `assess_call`).
-  Expect false positives; the rule table (`DANGEROUS`) is easy to extend.
-- **Signature undo** re-applies the old prototype from text. Exotic old types (templates, function pointers) cannot be restored
-  automatically and the undo says so instead of guessing.
-- `search_code` and the scans hold the same lock as the decompiler: each has a time budget (default 20-25 s) and reports
-  where to continue, but a long scan still delays other requests meanwhile.
+- **Names are the model's.** The pipeline validates and gates them (generic names rejected, confidence floor, abstaining allowed) but cannot
+  make a weak model good; the harness exists to tell you whether it is.
+- **The no-model baseline is deliberately crude** (dominant import category, else words from a string). It is a floor, not a competitor.
+- **Equivalence in scoring** uses a hand-written abbreviation and synonym table in `bridge/naming.py` (`release` = `free`, `cfg` = `config`).
+  Extend it for your domain (printing terms) if grades look too strict or too generous; `tests/test_naming.py` shows the intent.
+- **`find_ioctls` classification** reports codes with a vendor-range function code (0x800+) or a documented code. Plain small IOCTLs of a
+  device type need `device_type` + `min_confidence=possible`, and can include ordinary numbers. The name table is small on purpose
+  (only values that follow from `CTL_CODE`); no printer-specific names were invented.
+- **Function matching across builds** is conservative and refuses identical twins; check the `--dry-run` list before applying.
+- **Indirect calls are invisible** to the call graph, so functions reached only through tables get no callee summaries.
 
-## Not done (deliberately)
+## Not done
 
-- The in-app C agent (`src/agent.c`) does not offer these tools; only the MCP server does.
-- Batch / leaf-first auto-annotation mode, printer-driver specific tools (IOCTL / dispatch-table / COM-interface recovery),
-  and the evaluation harness (ground-truth scoring against symbols) were discussed but are not part of this change.
+- **The Reasoner -> Coder orchestrator is still not wired into the window.** It needs a worker thread and libcurl for Windows in the exe
+  build (the exe has no HTTP client library); that needs a Windows build environment to verify, so it was left alone rather than shipped
+  untested.
+- COM interface recovery by known IIDs (no GUID table was written from memory: a wrong GUID would mislabel).
+- Feeding table / IOCTL context into the annotation prompts; a UI for structures and signatures; PDB import for the answer key.
+- A `LICENSE` file: that is your choice to make. The third-party code in `third_party/` (cJSON, Nuklear) carries its own licences.
 
 ## Suggested git steps
 
-```
-git checkout -b feature/analysis-tools
-git add -A
-git commit -m "Add call-graph, triage, PE and type tools to the MCP server"
-git push -u origin feature/analysis-tools
-```
+All of this is on `claude/brave-goldberg-kykqdd`. Review the diff by area (the commits are split that way), run the checklist above, then merge.

@@ -7,6 +7,91 @@
 #include "cJSON.h"
 #include "netio.h"
 
+#ifdef _WIN32
+#include <windows.h>
+#include <wincrypt.h>
+#endif
+
+/* ---- keeping the API key off the disk in the clear ----
+ * On Windows the key is sealed with DPAPI (CryptProtectData): only the same Windows user on the same machine can open it, so a copy
+ * of settings.json taken elsewhere, or read by another account, does not contain the key. Elsewhere there is no such facility and the
+ * key is stored as before. Old files with a plain "api_key" are still read, and rewritten sealed the next time settings are saved. */
+
+#ifdef _WIN32
+static void to_hex(const unsigned char *b, size_t n, char *out)
+{
+    static const char d[] = "0123456789abcdef";
+    size_t i;
+    for (i = 0; i < n; i++) {
+        out[2 * i] = d[b[i] >> 4];
+        out[2 * i + 1] = d[b[i] & 15];
+    }
+    out[2 * n] = '\0';
+}
+
+static int hex_val(char c)
+{
+    return c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : c >= 'A' && c <= 'F' ? c - 'A' + 10 : -1;
+}
+#endif
+
+/* Returns a malloc'd hex string of the sealed key, or NULL when sealing is not available. */
+static char *secret_protect(const char *plain)
+{
+#ifdef _WIN32
+    DATA_BLOB in, out;
+    char *hex;
+    in.pbData = (BYTE *)plain;
+    in.cbData = (DWORD)strlen(plain);
+    if (!CryptProtectData(&in, L"Jix API key", NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out)) return NULL;
+    hex = (char *)malloc((size_t)out.cbData * 2 + 1);
+    if (hex) to_hex(out.pbData, out.cbData, hex);
+    LocalFree(out.pbData);
+    return hex;
+#else
+    (void)plain;
+    return NULL;
+#endif
+}
+
+/* 0 and `dst` filled on success; -1 when it cannot be opened (another user, another machine, damaged, or no DPAPI here). */
+static int secret_unprotect(const char *hex, char *dst, size_t n)
+{
+#ifdef _WIN32
+    size_t len = strlen(hex), i;
+    DATA_BLOB in, out;
+    int ok;
+    if (len == 0 || len % 2 != 0 || len > 8192) return -1;
+    in.cbData = (DWORD)(len / 2);
+    in.pbData = (BYTE *)malloc(in.cbData);
+    if (!in.pbData) return -1;
+    for (i = 0; i < in.cbData; i++) {
+        int hi = hex_val(hex[2 * i]), lo = hex_val(hex[2 * i + 1]);
+        if (hi < 0 || lo < 0) {
+            free(in.pbData);
+            return -1;
+        }
+        in.pbData[i] = (BYTE)(hi * 16 + lo);
+    }
+    ok = CryptUnprotectData(&in, NULL, NULL, NULL, NULL, CRYPTPROTECT_UI_FORBIDDEN, &out);
+    free(in.pbData);
+    if (!ok) return -1;
+    if (out.cbData >= n) {
+        LocalFree(out.pbData);
+        return -1;
+    }
+    memcpy(dst, out.pbData, out.cbData);
+    dst[out.cbData] = '\0';
+    LocalFree(out.pbData);
+    return 0;
+#else
+    (void)hex;
+    (void)dst;
+    (void)n;
+    return -1;
+#endif
+}
+
 void settings_defaults(Settings *s)
 {
     memset(s, 0, sizeof *s);
@@ -85,7 +170,13 @@ int settings_load(Settings *s, const char *file)
     get_str(llm, "host", s->llm.host, sizeof s->llm.host);
     get_int(llm, "port", &s->llm.port, 1, 65535);
     get_str(llm, "path", s->llm.path, sizeof s->llm.path);
-    get_str(llm, "api_key", s->llm.api_key, sizeof s->llm.api_key);
+    get_str(llm, "api_key", s->llm.api_key, sizeof s->llm.api_key); /* older files, or a platform without DPAPI */
+    {
+        const cJSON *sealed = cJSON_GetObjectItemCaseSensitive(llm, "api_key_dpapi");
+        char key[sizeof s->llm.api_key];
+        if (cJSON_IsString(sealed) && sealed->valuestring && secret_unprotect(sealed->valuestring, key, sizeof key) == 0)
+            snprintf(s->llm.api_key, sizeof s->llm.api_key, "%s", key);
+    }
     get_str(llm, "model", s->llm.model, sizeof s->llm.model);
     get_int(llm, "num_ctx", &s->llm.num_ctx, 1024, 1 << 20);
     get_int(llm, "max_tokens", &s->llm.max_tokens, 0, 1 << 20);
@@ -148,7 +239,15 @@ int settings_save(const Settings *s, const char *file)
     cJSON_AddStringToObject(llm, "host", s->llm.host);
     cJSON_AddNumberToObject(llm, "port", s->llm.port);
     cJSON_AddStringToObject(llm, "path", s->llm.path);
-    cJSON_AddStringToObject(llm, "api_key", s->llm.api_key);
+    {
+        char *sealed = s->llm.api_key[0] ? secret_protect(s->llm.api_key) : NULL;
+        if (sealed) { /* sealed: the plain key is not written at all */
+            cJSON_AddStringToObject(llm, "api_key_dpapi", sealed);
+            free(sealed);
+        } else {
+            cJSON_AddStringToObject(llm, "api_key", s->llm.api_key);
+        }
+    }
     cJSON_AddStringToObject(llm, "model", s->llm.model);
     cJSON_AddNumberToObject(llm, "num_ctx", s->llm.num_ctx);
     cJSON_AddNumberToObject(llm, "max_tokens", s->llm.max_tokens);

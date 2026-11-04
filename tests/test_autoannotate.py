@@ -343,6 +343,12 @@ class ConfigTest(unittest.TestCase):
         self.assertEqual((c.min_size, c.apply, c.min_confidence, c.only, c.state_path, c.source), (32, False, 1.0, ("0x10",), None, "agent-auto"))
         with self.assertRaises(P.BridgeError):
             A.AnnotateConfig.from_params({"min_size": "lots"})
+        for bad in ({"only": ["0x10", "banana"]}, {"only": "0x10"}, {"only": [None]}):
+            with self.assertRaises(P.BridgeError, msg=str(bad)):
+                A.AnnotateConfig.from_params(bad)  # a bad address is refused up front, not halfway through a run
+        self.assertFalse(A.AnnotateConfig.from_params({"apply": "false"}).apply)  # a string "false" is false
+        self.assertTrue(A.AnnotateConfig.from_params({"dry_run_is_not_a_field": 1, "comments": "yes"}).comments)
+        self.assertFalse(S.llm_from_params({"model": "m", "think": "false"}).cfg.think)
 
 
 class BatchQueueTest(unittest.TestCase):
@@ -528,3 +534,47 @@ class McpToolsTest(unittest.TestCase):
             _wait(mgr)
         self.assertTrue(prog.f[0x3000]["name"].startswith("FUN_"))
         self.assertEqual(prog.journal, [])
+
+
+class CliTest(unittest.TestCase):
+    def run_cli(self, *argv):
+        import contextlib
+        import io
+        from bridge import annotate_cli as C
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            code = C.main(list(argv))
+        return code, out.getvalue(), err.getvalue()
+
+    def serve(self, prog):
+        from bridge.server import BridgeServer
+        names = ("call_graph", "analyze_function", "notes_list", "rename_function", "note_save", "set_comment", "program_info")
+        srv = BridgeServer(("127.0.0.1", 0), {n: (lambda p, n=n: prog.call(n, p)) for n in names})
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        return srv
+
+    def test_dry_run_then_real_run_over_tcp(self):
+        prog = program()
+        srv = self.serve(prog)
+        try:
+            with FakeLlm(_respond) as llm, tempfile.TemporaryDirectory() as d:
+                base = ["--attach", f"127.0.0.1:{srv.server_address[1]}", "--llm-model", "m", "--llm-port", str(llm.port)]
+                code, out, err = self.run_cli(*base, "--dry-run", "-o", os.path.join(d, "p.json"))
+                self.assertEqual(code, 0, err)
+                self.assertIn("5 proposed", out)
+                self.assertEqual(prog.journal, [])
+                self.assertEqual(len(json.loads(Path(d, "p.json").read_text())["proposals"]), 5)
+                code, out, err = self.run_cli(*base, "--state", os.path.join(d, "s.json"))
+                self.assertEqual(code, 0, err)
+                self.assertIn("5 renamed", out)
+                self.assertEqual(prog.f[0x3000]["name"], "compute_crc32")
+                code, out, _ = self.run_cli(*base, "--state", os.path.join(d, "s.json"))  # nothing left to do
+                self.assertIn("0 renamed", out)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_bad_model_host_is_refused_before_connecting(self):
+        code, _, err = self.run_cli("--attach", "127.0.0.1:9", "--llm-model", "m", "--llm-host", "8.8.8.8")
+        self.assertEqual(code, 2)
+        self.assertIn("must be on this machine", err)

@@ -8,3 +8,4 @@ __pycache__/
 *.rep/
 build/
 *.whl
+!eval_corpus/*.exe

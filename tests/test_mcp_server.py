@@ -709,3 +709,64 @@ class StdioSubprocessTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class ResourcesAndPromptsTest(unittest.TestCase):
+    def setUp(self):
+        self.caller = FakeCaller({
+            "report": {"markdown": "# Jix report: a.dll\n"},
+            "notes_list": {"total": 1, "offset": 0, "notes": [{"address": "0x1000", "name": "main", "kind": "summary", "text": "Entry."}]},
+            "journal_list": {"total": 0, "offset": 0, "entries": []},
+        })
+        self.s = McpServer(self.caller, "safe")
+
+    def test_capabilities_advertise_resources_and_prompts(self):
+        caps = rpc(self.s, "initialize", {"protocolVersion": "2025-06-18"})["result"]["capabilities"]
+        self.assertTrue({"tools", "resources", "prompts"} <= set(caps))
+
+    def test_resources_list_and_read(self):
+        res = rpc(self.s, "resources/list")["result"]["resources"]
+        self.assertEqual({r["uri"] for r in res}, {"jix://report", "jix://notes", "jix://edits"})
+        for r in res:
+            self.assertTrue(r["name"] and r["description"] and r["mimeType"])
+        body = rpc(self.s, "resources/read", {"uri": "jix://report"})["result"]["contents"][0]
+        self.assertEqual((body["uri"], body["mimeType"]), ("jix://report", "text/markdown"))
+        self.assertIn("Jix report", body["text"])
+        self.assertIn("0x1000 main: Entry.", rpc(self.s, "resources/read", {"uri": "jix://notes"})["result"]["contents"][0]["text"])
+        self.assertIn("0 of 0 edits", rpc(self.s, "resources/read", {"uri": "jix://edits"})["result"]["contents"][0]["text"])
+        self.assertEqual(rpc(self.s, "resources/templates/list")["result"], {"resourceTemplates": []})
+
+    def test_unknown_resource_and_no_program(self):
+        for uri in ("jix://nope", "file:///etc/passwd", None, 5):
+            e = rpc(self.s, "resources/read", {"uri": uri})["error"]
+            self.assertEqual(e["code"], -32002, uri)
+        s = McpServer(FakeCaller({"report": P.BridgeError(-32004, "no program is open")}), "safe")
+        e = rpc(s, "resources/read", {"uri": "jix://report"})["error"]
+        self.assertIn("open_program", e["message"])
+
+    def test_prompts_list_get_and_arguments(self):
+        names = {p["name"] for p in rpc(self.s, "prompts/list")["result"]["prompts"]}
+        self.assertEqual(names, {"triage_binary", "name_functions", "audit_dangerous_calls", "map_driver_handlers"})
+        r = rpc(self.s, "prompts/get", {"name": "name_functions", "arguments": {"count": "3"}})["result"]
+        text = r["messages"][0]["content"]["text"]
+        self.assertEqual(r["messages"][0]["role"], "user")
+        self.assertIn("Repeat 3 times", text)
+        self.assertIn("get_annotation_queue", text)
+        self.assertIn("Repeat 100 times", rpc(self.s, "prompts/get", {"name": "name_functions", "arguments": {"count": 5000}})["result"]["messages"][0]["content"]["text"])
+        self.assertIn("Repeat 10 times", rpc(self.s, "prompts/get", {"name": "name_functions", "arguments": {"count": "junk"}})["result"]["messages"][0]["content"]["text"])
+        t = rpc(self.s, "prompts/get", {"name": "triage_binary", "arguments": {"focus": "network access"}})["result"]["messages"][0]["content"]["text"]
+        self.assertIn("Pay particular attention to: network access.", t)
+        self.assertNotIn("{focus}", rpc(self.s, "prompts/get", {"name": "triage_binary"})["result"]["messages"][0]["content"]["text"])
+        a = rpc(self.s, "prompts/get", {"name": "audit_dangerous_calls", "arguments": {"category": "copy"}})["result"]["messages"][0]["content"]["text"]
+        self.assertIn("category=copy", a)
+        self.assertEqual(rpc(self.s, "prompts/get", {"name": "nope"})["error"]["code"], P.INVALID_PARAMS)
+
+    def test_every_prompt_only_names_tools_that_exist(self):
+        import re
+        from bridge import mcp_extras as X
+        tools = {t.name for t in T.build_tools()} | {"open_program"}
+        for name in X.PROMPTS:
+            text = X.get_prompt(name, {})["messages"][0]["content"]["text"]
+            for word in set(re.findall(r"\b[a-z]+(?:_[a-z]+)+\b", text)):
+                if word.startswith(("get_", "list_", "find_", "scan_", "save_", "rename_", "analyze_", "reachable_", "decode_", "open_")):
+                    self.assertIn(word, tools, f"{name} mentions {word}")
