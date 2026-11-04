@@ -41,6 +41,7 @@
 #include "llm.h"
 #include "llm_proc.h"
 #include "mcp.h"
+#include "palette.h"
 #include "probe.h"
 #include "settings.h"
 #include "textview.h"
@@ -131,6 +132,8 @@ typedef enum {
     ACT_ANNOTATE,
     ACT_BOOKMARK,
     ACT_BOOKMARK_TAB,
+    ACT_PALETTE,
+    ACT_CALLGRAPH,
     ACT_LLM_RESTART,
     ACT_LLM_LOG,
     ACT_SETTINGS_APPLY_LLM,
@@ -272,6 +275,18 @@ typedef struct {
     uint64_t ann_next_ms;
     char ann_msg[240];
 
+    /* command palette (Ctrl+K) and call-graph window */
+    int pal_open, pal_focus, pal_sel, pal_move;
+    char pal_q[64];
+    int cg_open, cg_inflight;
+    cJSON *cg_callers, *cg_callees;
+    char cg_for[24];
+    int fn_mode, fn_mode_applied; /* function list filter: 0 all, 1 named, 2 unnamed */
+
+    cJSON *overview;     /* the dashboard shown while no function is selected */
+    char ov_program[96];
+    int ov_pending;
+
     /* Bookmarks of the open program (kept in %APPDATA%\Jix) */
     BookmarkList bm;
     char bm_file[MAX_PATH];
@@ -298,6 +313,9 @@ static void ann_reset(void);
 static void ann_toggle(void);
 static void bm_reload(void);
 static void llm_proc_stop(void);
+static int is_generated_name(const char *name);
+static void pal_open_now(void);
+static void overview_request(void);
 static void llm_proc_reset(void);
 static void bookmark_current(void);
 static void scan_current(const char *title, const char *tool, const char *fmt);
@@ -360,6 +378,13 @@ static int icontains(const char *hay, const char *needle)
     return 0;
 }
 
+/* FUN_..., sub_..., thunk_FUN_...: a name the decompiler made up, so the function is still unnamed */
+static int is_generated_name(const char *name)
+{
+    return !strncmp(name, "FUN_", 4) || !strncmp(name, "SUB_", 4) || !strncmp(name, "sub_", 4) || !strncmp(name, "thunk_FUN_", 10) ||
+           !strncmp(name, "LAB_", 4);
+}
+
 static void rebuild_filter(void)
 {
     int i, n = 0;
@@ -370,8 +395,11 @@ static void rebuild_filter(void)
         return;
     }
     for (i = 0; i < g.nfuncs; i++)
-        if (icontains(g.funcs[i].name, g.filter) || icontains(g.funcs[i].addr, g.filter)) g.filtered[n++] = i;
+        if ((icontains(g.funcs[i].name, g.filter) || icontains(g.funcs[i].addr, g.filter)) &&
+            (g.fn_mode == 0 || (g.fn_mode == 2) == is_generated_name(g.funcs[i].name)))
+            g.filtered[n++] = i;
     g.nfiltered = n;
+    g.fn_mode_applied = g.fn_mode;
     snprintf(g.filter_applied, sizeof g.filter_applied, "%s", g.filter);
     g.filter_version = g.funcs_version;
 }
@@ -597,6 +625,9 @@ static void clear_program_view(void)
     g.decompiling = 0;
     bm_free(&g.bm);
     g.bm_sel = -1;
+    cJSON_Delete(g.overview);
+    g.overview = NULL;
+    g.ov_pending = 0;
     ann_reset();
     free(g.orig_code);
     g.orig_code = NULL;
@@ -1128,6 +1159,17 @@ static void run_extra_action(Action a, int *dialog)
     case ACT_ANNOTATE: ann_toggle(); break;
     case ACT_BOOKMARK: bookmark_current(); break;
     case ACT_BOOKMARK_TAB: g.ws.tab = TAB_BOOKMARKS; break;
+    case ACT_PALETTE:
+        if (g.pal_open) g.pal_open = 0;
+        else pal_open_now();
+        break;
+    case ACT_CALLGRAPH:
+        g.cg_open = !g.cg_open;
+        if (g.cg_open) {
+            g.cg_for[0] = '\0';
+            g.cg_inflight = 0;
+        }
+        break;
     case ACT_LLM_RESTART:
         if (g.settings.llm.provider == LLM_PROVIDER_BUILTIN) {
             llm_proc_reset();
@@ -1179,6 +1221,7 @@ static void run_extra_action(Action a, int *dialog)
                     "Ctrl+F   Find in code      F3 / Shift+F3  next / previous\n"
                     "Ctrl+G   Go to line, 0x address or function name\n"
                     "Alt+Left / Alt+Right   Back / forward through viewed functions\n"
+                    "Ctrl+K   Command palette: any action or function by typing\n"
                     "Ctrl+D   Bookmark / un-bookmark the shown function\n"
                     "Ctrl+= / Ctrl+- / Ctrl+0   Zoom in / out / reset (Ctrl+wheel too)\n"
                     "Ctrl+,   Settings\n"
@@ -1186,7 +1229,8 @@ static void run_extra_action(Action a, int *dialog)
                     "Jix - keyboard shortcuts", MB_OK | MB_ICONINFORMATION);
         break;
     case ACT_ESCAPE:
-        if (g.cm_open) g.cm_open = 0;
+        if (g.pal_open) g.pal_open = 0;
+        else if (g.cm_open) g.cm_open = 0;
         else if (g.sui.open) g.sui.open = 0;
         else g.bar.mode = BAR_NONE;
         break;
@@ -1634,6 +1678,15 @@ static void list_ai_tools(void)
 
 /* ---- Auto-annotate: the bridge runs the batch; this window starts it, shows progress and lets you stop it ---- */
 
+static void overview_request(void)
+{
+    cJSON *p;
+    if (!bridge_is_connected(&g.bridge) || g.ov_pending || !g.program[0]) return;
+    p = cJSON_CreateObject();
+    cJSON_AddNumberToObject(p, "budget_s", 8);
+    if (bridge_request(&g.bridge, BR_REQ_OVERVIEW, "overview", p, g.program) >= 0) g.ov_pending = 1;
+}
+
 static void ann_reset(void)
 {
     cJSON_Delete(g.ann_recent);
@@ -1735,6 +1788,7 @@ static void on_annotate_result(const char *tag, const JrResponse *resp)
                 g.list_gen++;
                 request_list_page(0);
                 g.nw_stale = 1;
+                overview_request(); /* the naming progress changed */
             }
         }
     }
@@ -2248,6 +2302,29 @@ static void on_bridge_event(BrEvent *ev)
             on_scan_result(ev->tag, &ev->resp);
             break;
         }
+        if (ev->kind == BR_REQ_GRAPH) {
+            const char *colon = strchr(ev->tag, ':');
+            int callers = !strncmp(ev->tag, "callers", 7);
+            g.cg_inflight--;
+            if (!colon || strcmp(colon + 1, g.cg_for) != 0 || ev->resp.is_error) break; /* for a function we have since left */
+            if (callers) {
+                cJSON_Delete(g.cg_callers);
+                g.cg_callers = cJSON_Duplicate(ev->resp.result, 1);
+            } else {
+                cJSON_Delete(g.cg_callees);
+                g.cg_callees = cJSON_Duplicate(ev->resp.result, 1);
+            }
+            break;
+        }
+        if (ev->kind == BR_REQ_OVERVIEW) {
+            if (strcmp(ev->tag, g.program) != 0) break; /* for a program we have since left */
+            g.ov_pending = 0;
+            if (!ev->resp.is_error) {
+                cJSON_Delete(g.overview);
+                g.overview = cJSON_Duplicate(ev->resp.result, 1);
+            }
+            break;
+        }
         if (ev->kind == BR_REQ_ANNOTATE) {
             on_annotate_result(ev->tag, &ev->resp);
             break;
@@ -2315,6 +2392,7 @@ static void on_bridge_event(BrEvent *ev)
             const cJSON *n = cJSON_GetObjectItemCaseSensitive(ev->resp.result, "name");
             if (cJSON_IsString(n)) snprintf(g.program, sizeof g.program, "%s", n->valuestring);
             bm_reload();
+            overview_request();
         } else if (ev->kind == BR_REQ_LIST) {
             char tag[16];
             list_tag(tag, sizeof tag);
@@ -2601,9 +2679,18 @@ static void pane_functions(struct nk_context *ctx, int row_h)
     nk_layout_row_dynamic(ctx, (float)row_h, 1);
     nk_label(ctx, title, NK_TEXT_LEFT);
     nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.filter, sizeof g.filter, nk_filter_default);
-    if (strcmp(g.filter, g.filter_applied) != 0 || g.filter_version != g.funcs_version) rebuild_filter();
+    {
+        static const char *const mode_label[] = {"All", "Named", "Unnamed"};
+        int m;
+        nk_layout_row_dynamic(ctx, (float)row_h + 2, 3);
+        for (m = 0; m < 3; m++) {
+            int on = g.fn_mode == m;
+            if (nk_selectable_label(ctx, mode_label[m], NK_TEXT_CENTERED, &on) && on) g.fn_mode = m;
+        }
+    }
+    if (strcmp(g.filter, g.filter_applied) != 0 || g.filter_version != g.funcs_version || g.fn_mode != g.fn_mode_applied) rebuild_filter();
 
-    nk_layout_row_dynamic(ctx, r.h - 2 * ((float)row_h + sp) - TAB_ROW_H(row_h, sp) - 28, 1);
+    nk_layout_row_dynamic(ctx, r.h - 3 * ((float)row_h + sp) - TAB_ROW_H(row_h, sp) - 28, 1);
     if (nk_list_view_begin(ctx, &v, "fnlist", NK_WINDOW_BORDER, row_h, g.nfiltered)) {
         int i;
         nk_layout_row_dynamic(ctx, (float)row_h, 1);
@@ -2611,8 +2698,12 @@ static void pane_functions(struct nk_context *ctx, int row_h)
             int idx = g.filtered[i], sel = (idx == g.selected);
             char label[140];
             struct nk_rect bounds = nk_widget_bounds(ctx);
-            snprintf(label, sizeof label, "%s  %s", g.funcs[idx].addr, g.funcs[idx].name);
+            int generated = is_generated_name(g.funcs[idx].name), marked = bm_find(&g.bm, g.funcs[idx].addr) >= 0;
+            snprintf(label, sizeof label, "%s%s  %s", marked ? "* " : "", g.funcs[idx].addr, g.funcs[idx].name);
+            if (generated) nk_style_push_color(ctx, &ctx->style.selectable.text_normal, nk_rgb(120, 126, 150)); /* made-up names recede */
+            else nk_style_push_color(ctx, &ctx->style.selectable.text_normal, nk_rgb(225, 230, 245));
             if (nk_selectable_label(ctx, label, NK_TEXT_LEFT, &sel) && sel) select_function(idx);
+            nk_style_pop_color(ctx);
             if (nk_input_mouse_clicked(&ctx->input, NK_BUTTON_RIGHT, bounds)) { /* right-click: open the action menu */
                 g.cm_open = g.cm_fresh = 1;
                 g.cm_idx = idx;
@@ -2839,6 +2930,138 @@ static void code_bar(struct nk_context *ctx, int row_h)
     }
 }
 
+/* ---- the overview dashboard: shown in the code pane while no function is selected ---- */
+
+static struct nk_color cap_color(const char *cat)
+{
+    if (!strcmp(cat, "network")) return nk_rgb(34, 211, 238);
+    if (!strcmp(cat, "crypto")) return nk_rgb(244, 114, 182);
+    if (!strcmp(cat, "registry")) return nk_rgb(251, 191, 36);
+    if (!strcmp(cat, "anti-debug")) return nk_rgb(248, 113, 113);
+    if (!strcmp(cat, "file")) return nk_rgb(74, 222, 128);
+    return nk_rgb(139, 92, 246);
+}
+
+static void ov_heading(struct nk_context *ctx, int row_h, const char *text)
+{
+    nk_layout_row_dynamic(ctx, (float)row_h + 10, 1);
+    nk_label_colored(ctx, text, NK_TEXT_LEFT, nk_rgb(150, 190, 235));
+}
+
+/* A wrapped paragraph whose row is tall enough for its text at the current width and zoom. */
+static void ov_paragraph(struct nk_context *ctx, int row_h, float width, const char *text, struct nk_color col)
+{
+    float cw = text_w(ctx->style.font, "0123456789", 10) / 10.0f;
+    int cols = cw > 1.0f ? (int)((width - 40.0f) / cw) : 60, lines;
+    if (cols < 20) cols = 20;
+    lines = 1 + (int)(strlen(text) / (size_t)cols);
+    nk_layout_row_dynamic(ctx, (float)lines * (float)row_h + 4, 1);
+    nk_label_colored_wrap(ctx, text, col);
+}
+
+static void draw_overview(struct nk_context *ctx, float height, float width, int row_h)
+{
+    const cJSON *ov = g.overview, *fn, *imp, *c, *f;
+    float rh = (float)row_h;
+    nk_layout_row_dynamic(ctx, height > 60 ? height : 60, 1);
+    if (!nk_group_begin(ctx, "overview", NK_WINDOW_BORDER)) return;
+    if (!ov) {
+        nk_layout_row_dynamic(ctx, rh * 2, 1);
+        nk_label_wrap(ctx, g.ov_pending ? "Looking over the program (imports, sections, risky calls)..." : "Select a function from the list.");
+        nk_group_end(ctx);
+        return;
+    }
+    {
+        const cJSON *pg = cJSON_GetObjectItemCaseSensitive(ov, "program");
+        char line[300];
+        nk_layout_row_dynamic(ctx, rh + 10, 1);
+        nk_label_colored(ctx, jstr_of(pg, "name"), NK_TEXT_LEFT, nk_rgb(235, 238, 250));
+        snprintf(line, sizeof line, "%s  |  %s  |  %s", jstr_of(pg, "format"), jstr_of(pg, "language"), jstr_of(pg, "compiler"));
+        nk_layout_row_dynamic(ctx, rh, 1);
+        nk_label_colored(ctx, line, NK_TEXT_LEFT, nk_rgb(138, 144, 168));
+    }
+    fn = cJSON_GetObjectItemCaseSensitive(ov, "functions");
+    if (fn) {
+        char line[160];
+        nk_size cur = (nk_size)(jnum_of(fn, "named_share") * 1000.0);
+        float ratio[2] = {0.62f, 0.38f};
+        ov_heading(ctx, row_h, "Naming progress");
+        nk_layout_row(ctx, NK_DYNAMIC, rh + 4, 2, ratio);
+        nk_progress(ctx, &cur, 1000, NK_FIXED);
+        snprintf(line, sizeof line, "%d of %d functions named", (int)jnum_of(fn, "named"), (int)jnum_of(fn, "total"));
+        nk_label(ctx, line, NK_TEXT_LEFT);
+        nk_layout_row_dynamic(ctx, rh + 6, 2);
+        if (nk_button_label(ctx, "Auto-annotate unnamed functions...")) g.ws.action = ACT_ANNOTATE;
+        if (nk_button_label(ctx, "Refresh this overview")) overview_request();
+    }
+    imp = cJSON_GetObjectItemCaseSensitive(ov, "imports");
+    if (imp && cJSON_GetObjectItemCaseSensitive(imp, "by_category") && cJSON_GetObjectItemCaseSensitive(imp, "by_category")->child) {
+        const cJSON *cats = cJSON_GetObjectItemCaseSensitive(imp, "by_category");
+        double top = 1.0;
+        int shown = 0;
+        char head[120];
+        cJSON_ArrayForEach(c, cats) if (c->valuedouble > top) top = c->valuedouble;
+        snprintf(head, sizeof head, "What its %d imports say it can do", (int)jnum_of(imp, "total"));
+        ov_heading(ctx, row_h, head);
+        cJSON_ArrayForEach(c, cats)
+        {
+            float cr[3] = {0.24f, 0.62f, 0.14f};
+            struct nk_rect b;
+            char num[16];
+            if (shown++ >= 8) break;
+            nk_layout_row(ctx, NK_DYNAMIC, rh, 3, cr);
+            nk_label(ctx, c->string, NK_TEXT_LEFT);
+            if (nk_widget(&b, ctx)) {
+                struct nk_command_buffer *cv = nk_window_get_canvas(ctx);
+                float w = (b.w - 4) * (float)(c->valuedouble / top);
+                nk_fill_rect(cv, nk_rect(b.x, b.y + b.h * 0.25f, b.w, b.h * 0.5f), 3.0f, nk_rgb(32, 36, 56));
+                nk_fill_rect(cv, nk_rect(b.x, b.y + b.h * 0.25f, w < 4 ? 4 : w, b.h * 0.5f), 3.0f, cap_color(c->string));
+            }
+            snprintf(num, sizeof num, "%d", (int)c->valuedouble);
+            nk_label(ctx, num, NK_TEXT_RIGHT);
+        }
+    }
+    f = cJSON_GetObjectItemCaseSensitive(ov, "findings");
+    if (f && cJSON_GetArraySize(f) > 0) {
+        const cJSON *x;
+        ov_heading(ctx, row_h, "Findings");
+        cJSON_ArrayForEach(x, f)
+        {
+            char line[500];
+            int warn = !strcmp(jstr_of(x, "level"), "warn");
+            snprintf(line, sizeof line, "%s %s", warn ? "!" : "-", jstr_of(x, "text"));
+            ov_paragraph(ctx, row_h, width, line, warn ? nk_rgb(251, 191, 36) : nk_rgb(190, 196, 215));
+        }
+    }
+    f = cJSON_GetObjectItemCaseSensitive(ov, "next_steps");
+    if (f && cJSON_GetArraySize(f) > 0) {
+        const cJSON *x;
+        ov_heading(ctx, row_h, "Suggested next steps");
+        cJSON_ArrayForEach(x, f)
+        {
+            char line[500];
+            snprintf(line, sizeof line, "> %s", x->valuestring ? x->valuestring : "");
+            ov_paragraph(ctx, row_h, width, line, nk_rgb(130, 205, 130));
+        }
+    }
+    ov_heading(ctx, row_h, "Quick scans (results appear in the AI pane)");
+    nk_layout_row_dynamic(ctx, rh + 6, 3);
+    if (nk_button_label(ctx, "Risky calls")) g.ws.action = ACT_SCAN_RISKY;
+    if (nk_button_label(ctx, "I/O control codes")) g.ws.action = ACT_SCAN_IOCTL;
+    if (nk_button_label(ctx, "Function tables")) g.ws.action = ACT_SCAN_TABLES;
+    if (nk_button_label(ctx, "Crypto constants")) g.ws.action = ACT_SCAN_CRYPTO;
+    if (nk_button_label(ctx, "Memory map")) g.ws.action = ACT_SCAN_MEMORY;
+    if (nk_button_label(ctx, "PE facts")) g.ws.action = ACT_SCAN_PE;
+    {
+        const cJSON *w = cJSON_GetObjectItemCaseSensitive(ov, "work");
+        char line[160];
+        snprintf(line, sizeof line, "Saved so far: %d notes, %d edits.", (int)jnum_of(w, "notes"), (int)jnum_of(w, "edits"));
+        nk_layout_row_dynamic(ctx, rh + 6, 1);
+        nk_label_colored(ctx, line, NK_TEXT_LEFT, nk_rgb(138, 144, 168));
+    }
+    nk_group_end(ctx);
+}
+
 static void pane_code(struct nk_context *ctx, int row_h)
 {
     struct nk_rect r = nk_window_get_content_region(ctx);
@@ -2849,8 +3072,8 @@ static void pane_code(struct nk_context *ctx, int row_h)
     float used = (float)row_h + 4 + sp;
     int can_back = g.hist_pos > 0, can_fwd = g.hist_pos + 1 < g.hist_n;
 
-    snprintf(title, sizeof title, "%s [%s]%s", g.cur_name[0] ? g.cur_name : "(no function selected)",
-             mode_name[g.view], g.decompiling ? " ..." : "");
+    if (!g.cur_addr[0]) snprintf(title, sizeof title, "Overview");
+    else snprintf(title, sizeof title, "%s [%s]%s", g.cur_name, mode_name[g.view], g.decompiling ? " ..." : "");
     nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 5, ratio);
     if (!can_back) nk_widget_disable_begin(ctx);
     if (nk_button_label(ctx, "<")) g.ws.action = ACT_BACK;
@@ -2873,7 +3096,8 @@ static void pane_code(struct nk_context *ctx, int row_h)
         g.code_scroll_reset = 0;
         g.bar.scroll_to = 0;
     }
-    draw_code(ctx, r.h - used - 28, r.w);
+    if (!g.cur_addr[0] && g.program[0]) draw_overview(ctx, r.h - used - 28, r.w, row_h);
+    else draw_code(ctx, r.h - used - 28, r.w);
 }
 
 /* ---- settings window ----------------------------------------------------- */
@@ -3508,6 +3732,220 @@ static void draw_annotate(struct nk_context *ctx, int w, int h, int row_h)
     if (nk_window_is_closed(ctx, "annotate") || nk_window_is_hidden(ctx, "annotate")) g.ann_open = 0;
 }
 
+/* ---- command palette (Ctrl+K): every action and every function by typing a few letters ---- */
+
+typedef struct {
+    const char *label;
+    Action act;
+    int needs_program, needs_function;
+} PalItem;
+
+static const PalItem PAL_ITEMS[] = {
+    {"Auto-annotate unnamed functions (AI)", ACT_ANNOTATE, 1, 0},
+    {"Overview: what is this file? (PE facts)", ACT_SCAN_PE, 1, 0},
+    {"Memory map and packing check", ACT_SCAN_MEMORY, 1, 0},
+    {"Scan for risky calls (strcpy, sprintf ...)", ACT_SCAN_RISKY, 1, 0},
+    {"Scan for crypto constants and tables", ACT_SCAN_CRYPTO, 1, 0},
+    {"Find I/O control codes (drivers)", ACT_SCAN_IOCTL, 1, 0},
+    {"Find function-pointer tables (vtables, dispatch)", ACT_SCAN_TABLES, 1, 0},
+    {"Imports: what the program calls", ACT_SCAN_IMPORTS, 1, 0},
+    {"Strings", ACT_SCAN_STRINGS, 1, 0},
+    {"Call tree of the selected function", ACT_SCAN_CALLTREE, 1, 1},
+    {"Library functions the selected function can reach", ACT_SCAN_REACH, 1, 1},
+    {"Hex dump of the selected function", ACT_SCAN_HEX, 1, 1},
+    {"Call graph window", ACT_CALLGRAPH, 1, 1},
+    {"Bookmark / remove bookmark (Ctrl+D)", ACT_BOOKMARK, 1, 1},
+    {"Show bookmarks", ACT_BOOKMARK_TAB, 0, 0},
+    {"Open folder...", ACT_OPEN_FOLDER, 0, 0},
+    {"Open file...", ACT_OPEN_FILE, 0, 0},
+    {"Find in code (Ctrl+F)", ACT_FIND, 0, 0},
+    {"Go to line, address or function (Ctrl+G)", ACT_GOTO, 0, 0},
+    {"Notes and edit history", ACT_NOTES, 0, 0},
+    {"Undo the last edit", ACT_UNDO_LAST, 1, 0},
+    {"Export report (Markdown)", ACT_EXPORT_REPORT, 1, 0},
+    {"AI thinking window", ACT_THINKING, 0, 0},
+    {"Restart the model server", ACT_LLM_RESTART, 0, 0},
+    {"Show the model server log", ACT_LLM_LOG, 0, 0},
+    {"Restart the Ghidra bridge", ACT_RESTART_BRIDGE, 0, 0},
+    {"Show the Ghidra bridge log", ACT_BRIDGE_LOG, 0, 0},
+    {"Settings (Ctrl+,)", ACT_SETTINGS, 0, 0},
+    {"Zoom in", ACT_ZOOM_IN, 0, 0},
+    {"Zoom out", ACT_ZOOM_OUT, 0, 0},
+    {"Reset zoom", ACT_ZOOM_RESET, 0, 0},
+    {"Keyboard shortcuts", ACT_SHORTCUTS, 0, 0},
+};
+#define PAL_N ((int)(sizeof PAL_ITEMS / sizeof PAL_ITEMS[0]))
+#define PAL_FUNCS 8
+#define PAL_ROWS 12
+
+static void pal_open_now(void)
+{
+    g.pal_open = 1;
+    g.pal_focus = 1;
+    g.pal_q[0] = '\0';
+    g.pal_sel = 0;
+}
+
+static void draw_palette(struct nk_context *ctx, int w, int h, int row_h)
+{
+    const char *labels[PAL_N + PAL_FUNCS];
+    int kinds[PAL_N + PAL_FUNCS]; /* >= 0: index into PAL_ITEMS; -1 - k: function index k */
+    static char fl[PAL_FUNCS][160];
+    int n = 0, i, ranks[PAL_ROWS], nr, nf = 0, run = -1;
+    int has_prog = g.program[0] != '\0', has_fn = g.cur_addr[0] != '\0';
+    float pw = w < 700 ? (float)w - 40 : 620, rh = (float)row_h, ph = (float)(PAL_ROWS + 2) * (rh + 7) + 16;
+    struct nk_rect rect = nk_rect(((float)w - pw) / 2, 80, pw, ph > (float)h - 100 ? (float)h - 100 : ph);
+    nk_flags fl_edit;
+    if (!g.pal_open) return;
+    if (nk_input_is_mouse_pressed(&ctx->input, NK_BUTTON_LEFT) && !nk_input_is_mouse_hovering_rect(&ctx->input, rect) && !g.pal_focus) {
+        g.pal_open = 0; /* a click elsewhere closes it */
+        return;
+    }
+    for (i = 0; i < PAL_N; i++) {
+        if ((PAL_ITEMS[i].needs_program && !has_prog) || (PAL_ITEMS[i].needs_function && !has_fn)) continue;
+        labels[n] = PAL_ITEMS[i].label;
+        kinds[n++] = i;
+    }
+    if (strlen(g.pal_q) >= 2) { /* matching functions are offered too */
+        for (i = 0; i < g.nfuncs && nf < PAL_FUNCS; i++)
+            if (icontains(g.funcs[i].name, g.pal_q) || icontains(g.funcs[i].addr, g.pal_q)) {
+                snprintf(fl[nf], sizeof fl[nf], "Go to %s  %s", g.funcs[i].name, g.funcs[i].addr);
+                labels[n] = fl[nf];
+                kinds[n++] = -1 - i;
+                nf++;
+            }
+    }
+    nr = pal_rank(labels, n, g.pal_q, ranks, PAL_ROWS);
+    if (g.pal_move) {
+        g.pal_sel += g.pal_move;
+        g.pal_move = 0;
+    }
+    if (nr == 0) g.pal_sel = 0;
+    else if (g.pal_sel < 0) g.pal_sel = nr - 1;
+    else if (g.pal_sel >= nr) g.pal_sel = 0;
+
+    if (nk_begin(ctx, "palette", rect, NK_WINDOW_BORDER | NK_WINDOW_NO_SCROLLBAR)) {
+        nk_layout_row_dynamic(ctx, rh + 6, 1);
+        if (g.pal_focus) {
+            nk_edit_focus(ctx, NK_EDIT_DEFAULT);
+            g.pal_focus = 0;
+        }
+        {
+            char before[sizeof g.pal_q];
+            snprintf(before, sizeof before, "%s", g.pal_q);
+            fl_edit = nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD | NK_EDIT_SIG_ENTER, g.pal_q, sizeof g.pal_q, nk_filter_default);
+            if (strcmp(before, g.pal_q) != 0) g.pal_sel = 0; /* typing restarts the selection at the best match */
+        }
+        if ((fl_edit & NK_EDIT_COMMITED) && nr > 0) run = g.pal_sel;
+        nk_layout_row_dynamic(ctx, rh, 1);
+        nk_label_colored(ctx, nr ? "Up / Down to choose, Enter to run, Esc to close" : "Nothing matches.", NK_TEXT_LEFT, nk_rgb(138, 144, 168));
+        for (i = 0; i < nr; i++) {
+            int sel = i == g.pal_sel;
+            nk_layout_row_dynamic(ctx, rh + 4, 1);
+            if (nk_selectable_label(ctx, labels[ranks[i]], NK_TEXT_LEFT, &sel) && sel) run = i;
+        }
+    }
+    nk_end(ctx);
+    if (run >= 0 && run < nr) {
+        int k = kinds[ranks[run]];
+        g.pal_open = 0;
+        if (k >= 0) g.ws.action = PAL_ITEMS[k].act;
+        else select_function(-1 - k);
+    }
+}
+
+/* ---- call graph window: the selected function with who calls it and what it calls; click a box to go there ---- */
+
+static void cg_request(void)
+{
+    static const char *const dir[2] = {"callers", "callees"};
+    int d;
+    if (!g.cur_addr[0] || !bridge_is_connected(&g.bridge)) return;
+    cJSON_Delete(g.cg_callers);
+    cJSON_Delete(g.cg_callees);
+    g.cg_callers = g.cg_callees = NULL;
+    snprintf(g.cg_for, sizeof g.cg_for, "%s", g.cur_addr);
+    g.cg_inflight = 2;
+    for (d = 0; d < 2; d++) {
+        char tag[64];
+        cJSON *p = cJSON_CreateObject();
+        cJSON_AddStringToObject(p, "function", g.cur_addr);
+        cJSON_AddStringToObject(p, "direction", dir[d]);
+        cJSON_AddNumberToObject(p, "limit", 14);
+        snprintf(tag, sizeof tag, "%s:%s", dir[d], g.cur_addr);
+        if (bridge_request(&g.bridge, BR_REQ_GRAPH, "function_refs", p, tag) < 0) g.cg_inflight--;
+    }
+}
+
+static void cg_node(struct nk_context *ctx, struct nk_command_buffer *cv, struct nk_rect box, const char *name, const char *addr, int center,
+                    int clickable)
+{
+    const struct nk_user_font *f = ctx->style.font;
+    char text[96];
+    int hover = clickable && nk_input_is_mouse_hovering_rect(&ctx->input, box), maxc = (int)((box.w - 14.0f) / (f->height * 0.55f));
+    int generated = is_generated_name(name);
+    AnimRgb edge = center ? TH_CYAN : hover ? TH_VIOLET : TH_BORDER;
+    nk_fill_rect(cv, box, 5.0f, center ? nk_rgb(32, 52, 76) : hover ? nk_rgb(44, 48, 78) : nk_rgb(28, 32, 50));
+    nk_stroke_rect(cv, box, 5.0f, center ? 2.0f : 1.0f, th_c(edge));
+    if (maxc < 6) maxc = 6;
+    snprintf(text, sizeof text, "%s", name);
+    if ((int)strlen(text) > maxc) snprintf(text + maxc - 2, sizeof text - (size_t)maxc + 2, "..");
+    th_text(cv, f, box.x + 7.0f, box.y + 4.0f, box.w - 10.0f, text, generated ? TH_DIM : TH_TEXT);
+    th_text(cv, f, box.x + 7.0f, box.y + 4.0f + f->height + 1.0f, box.w - 10.0f, addr, TH_DIM);
+}
+
+static void draw_callgraph(struct nk_context *ctx, int w, int h, int row_h)
+{
+    struct nk_rect bounds = nk_rect((float)w * 0.22f + 90, 120, w < 900 ? (float)w - 40 : 760, h < 700 ? (float)h - 130 : 560);
+    if (!g.cg_open) return;
+    if (g.cur_addr[0] && strcmp(g.cur_addr, g.cg_for) != 0 && g.cg_inflight <= 0) cg_request();
+    if (nk_begin_titled(ctx, "callgraph", "Call graph", bounds, NK_WINDOW_BORDER | NK_WINDOW_MOVABLE | NK_WINDOW_SCALABLE | NK_WINDOW_TITLE |
+                                                                   NK_WINDOW_CLOSABLE | NK_WINDOW_NO_SCROLLBAR)) {
+        struct nk_rect r = nk_window_get_content_region(ctx), b;
+        float rh = (float)row_h;
+        nk_layout_row_dynamic(ctx, rh, 1);
+        nk_label_colored(ctx, g.cur_addr[0] ? "Callers on the left, callees on the right. Click a box to go there." : "Select a function first.", NK_TEXT_LEFT,
+                         nk_rgb(138, 144, 168));
+        nk_layout_row_dynamic(ctx, r.h - rh - 24 > 80 ? r.h - rh - 24 : 80, 1);
+        if (g.cur_addr[0] && nk_widget(&b, ctx)) {
+            struct nk_command_buffer *cv = nk_window_get_canvas(ctx);
+            float bw = b.w < 520 ? b.w * 0.30f : 190.0f, bh = rh * 2.0f + 10.0f, gap = 8.0f;
+            struct nk_rect mid = nk_rect(b.x + (b.w - bw) / 2, b.y + (b.h - bh) / 2, bw, bh);
+            int side, goto_idx = -1;
+            for (side = 0; side < 2; side++) {
+                const cJSON *arr = cJSON_GetObjectItemCaseSensitive(side ? g.cg_callees : g.cg_callers, "functions"), *e;
+                int cnt = cJSON_GetArraySize(arr), k = 0, fit = (int)((b.h - 8.0f) / (bh + gap));
+                float x = side ? b.x + b.w - bw - 6.0f : b.x + 6.0f, y0;
+                if (fit < 1) fit = 1;
+                if (cnt > fit) cnt = fit;
+                y0 = b.y + (b.h - (float)cnt * (bh + gap) + gap) / 2.0f;
+                cJSON_ArrayForEach(e, arr)
+                {
+                    struct nk_rect box;
+                    struct nk_vec2 a, z;
+                    if (k >= cnt) break;
+                    box = nk_rect(x, y0 + (float)k * (bh + gap), bw, bh);
+                    a = side ? nk_vec2(mid.x + mid.w, mid.y + mid.h / 2) : nk_vec2(box.x + box.w, box.y + box.h / 2);
+                    z = side ? nk_vec2(box.x, box.y + box.h / 2) : nk_vec2(mid.x, mid.y + mid.h / 2);
+                    nk_stroke_curve(cv, a.x, a.y, a.x + (z.x - a.x) * 0.5f, a.y, a.x + (z.x - a.x) * 0.5f, z.y, z.x, z.y, 1.4f, nk_rgb(70, 78, 120));
+                    cg_node(ctx, cv, box, jstr_of(e, "name"), jstr_of(e, "address"), 0, 1);
+                    if (nk_input_mouse_clicked(&ctx->input, NK_BUTTON_LEFT, box)) goto_idx = find_func_by_addr(jstr_of(e, "address"));
+                    k++;
+                }
+                if (!cnt) {
+                    char none[40];
+                    snprintf(none, sizeof none, "%s", g.cg_inflight > 0 ? "loading..." : side ? "calls nothing known" : "no known callers");
+                    th_text(cv, ctx->style.font, x + 6, b.y + b.h / 2 - rh / 2, bw, none, TH_DIM);
+                }
+            }
+            cg_node(ctx, cv, mid, g.cur_name, g.cur_addr, 1, 0);
+            if (goto_idx >= 0) select_function(goto_idx);
+        }
+    }
+    nk_end(ctx);
+    if (nk_window_is_closed(ctx, "callgraph") || nk_window_is_hidden(ctx, "callgraph")) g.cg_open = 0;
+}
+
 /* The right-click menu of the function list: a small floating window (popups do not work inside scrolling lists). */
 static void draw_ctxmenu(struct nk_context *ctx, int w, int h, int row_h)
 {
@@ -3626,7 +4064,7 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     }
 
     nk_layout_row_push(ctx, menu_w(ctx, "View"));
-    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 12.0f * (rh + 6) + 20))) {
+    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 14.0f * (rh + 6) + 20))) {
         nk_layout_row_dynamic(ctx, rh, 1);
         if (nk_menu_item_label(ctx, "Files tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FILES;
         if (nk_menu_item_label(ctx, "Functions tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FUNCTIONS;
@@ -3651,6 +4089,8 @@ static void menu_bar(struct nk_context *ctx, int row_h)
         }
         menu_item(ctx, g.think_open ? "[x] AI thinking window" : "[ ] AI thinking window", 1, ACT_THINKING);
         menu_item(ctx, g.nw_open ? "[x] Notes and edit history" : "[ ] Notes and edit history", 1, ACT_NOTES);
+        menu_item(ctx, g.cg_open ? "[x] Call graph window" : "[ ] Call graph window", g.cur_addr[0] != 0, ACT_CALLGRAPH);
+        menu_item(ctx, "Command palette    Ctrl+K", 1, ACT_PALETTE);
         menu_item(ctx, "Zoom In    Ctrl+=", 1, ACT_ZOOM_IN);
         menu_item(ctx, "Zoom Out    Ctrl+-", 1, ACT_ZOOM_OUT);
         menu_item(ctx, "Reset Zoom    Ctrl+0", 1, ACT_ZOOM_RESET);
@@ -3759,7 +4199,12 @@ static void draw_ui(struct nk_context *ctx, int w, int h, int row_h)
                  llm_provider_name(g.settings.llm.provider), g.model, g.status);
         nk_layout_row_dynamic(ctx, (float)row_h + 4.0f, 1);
         if (nk_widget(&bounds, ctx)) {
-            snprintf(status, sizeof status, "%s%s%s%s: %s | %s", llm_provider_name(g.settings.llm.provider), lp_state_word()[0] ? " (" : "", lp_state_word(),
+            {
+                const cJSON *fo = g.overview ? cJSON_GetObjectItemCaseSensitive(g.overview, "functions") : NULL;
+                if (fo) snprintf(status, sizeof status, "%d/%d named | ", (int)jnum_of(fo, "named"), (int)jnum_of(fo, "total"));
+                else status[0] = '\0';
+            }
+            snprintf(status + strlen(status), sizeof status - strlen(status), "%s%s%s%s: %s | %s", llm_provider_name(g.settings.llm.provider), lp_state_word()[0] ? " (" : "", lp_state_word(),
                      lp_state_word()[0] ? ")" : "", g.model, g.status);
             theme_statusbar(ctx, bounds, now, &ts, status);
         }
@@ -3779,6 +4224,10 @@ static LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
     /* A bare Alt press (or Alt+F10) would start the window menu's modal loop, which stops this program's own loop: no
      * redraws, no streaming text, no bridge polling until the next key. Alt+Space (the system menu) still works. */
     if (msg == WM_SYSCOMMAND && (wp & 0xFFF0) == SC_KEYMENU && lp == 0) return 0;
+    if (msg == WM_KEYDOWN && g.pal_open && (wp == VK_UP || wp == VK_DOWN)) { /* the palette is driven by the arrow keys (the GDI backend has none); holding repeats */
+        g.pal_move += wp == VK_DOWN ? 1 : -1;
+        return 0;
+    }
     if ((msg == WM_KEYDOWN || msg == WM_SYSKEYDOWN) && !(lp & (1 << 30))) { /* shortcuts; ignore auto-repeat */
         int ctrl = GetKeyState(VK_CONTROL) < 0, shift = GetKeyState(VK_SHIFT) < 0, alt = (lp & (1 << 29)) != 0;
         Action a = ACT_NONE;
@@ -3789,6 +4238,7 @@ static LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             case 'F': a = ACT_FIND; break;
             case 'G': a = ACT_GOTO; break;
             case 'D': a = ACT_BOOKMARK; break;
+            case 'K': a = ACT_PALETTE; break;
             case '0':
             case VK_NUMPAD0: a = ACT_ZOOM_RESET; break;
             case VK_OEM_PLUS:
@@ -3806,7 +4256,7 @@ static LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             a = ACT_REFRESH;
         } else if (wp == VK_F3) {
             a = shift ? ACT_FIND_PREV : ACT_FIND_NEXT;
-        } else if (wp == VK_ESCAPE && (g.sui.open || g.bar.mode != BAR_NONE)) {
+        } else if (wp == VK_ESCAPE && (g.pal_open || g.sui.open || g.bar.mode != BAR_NONE)) {
             a = ACT_ESCAPE;
         }
         if (a != ACT_NONE) {
@@ -4051,6 +4501,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                 draw_think(ctx, rc.right, rc.bottom, row_h);
                 draw_notes(ctx, rc.right, rc.bottom, row_h);
                 draw_annotate(ctx, rc.right, rc.bottom, row_h);
+                draw_callgraph(ctx, rc.right, rc.bottom, row_h);
+                draw_palette(ctx, rc.right, rc.bottom, row_h);
                 draw_ctxmenu(ctx, rc.right, rc.bottom, row_h);
                 draw_settings(ctx, rc.right, rc.bottom, row_h);
                 nk_gdi_render(th_c(TH_BG));

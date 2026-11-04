@@ -64,10 +64,23 @@ class FakeProgram:
 
     def m_list_functions(self, p):
         rows = sorted(self.f.values(), key=lambda x: x["addr"])
+        if p.get("only_unnamed"):
+            rows = [x for x in rows if UNNAMED_RE.match(x["name"])]
         off, lim = p.get("offset", 0), min(p.get("limit", 500), 500)
         return {"total": len(rows), "offset": off, "functions": [
             {"name": x["name"], "address": self.hx(x["addr"]), "size": x["size"], "external": False, "thunk": x["thunk"]}
             for x in rows[off:off + lim]]}
+
+    def m_function_refs(self, p):
+        x = self._find(p["function"])
+        if p["direction"] == "callees":
+            found = [self.f[c] for c in x["callees"] if c in self.f]
+        else:
+            found = [o for o in self.f.values() if x["addr"] in o["callees"]]
+        rows = [{"name": o["name"], "address": self.hx(o["addr"])} for o in sorted(found, key=lambda o: o["addr"])]
+        off, lim = p.get("offset", 0), p.get("limit", 50)
+        return {"function": x["name"], "address": self.hx(x["addr"]), "direction": p["direction"], "total": len(rows), "offset": off,
+                "functions": rows[off:off + lim]}
 
     def m_analyze_function(self, p):
         x = self._find(p["function"])

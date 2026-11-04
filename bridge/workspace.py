@@ -185,12 +185,23 @@ class ProgramManager:
             "workspace_open_program": self.workspace_open_program,
             "workspace_close_program": self.workspace_close_program,
             "tool_call": self.tool_call,
+            "overview": self.overview,
             **PROGRAMLESS_METHODS,
         }
         for name in PROGRAM_METHODS:
             m[name] = self._delegate(name)
         m.update(self._annotate.methods())
         return m
+
+    def overview(self, params: dict) -> dict:
+        """A one-screen summary of the open program (bridge/overview.py)."""
+        from .annotate_service import _GuardedCaller
+        from .overview import build
+
+        program = self.current_program()
+        if program is None:
+            raise P.BridgeError(NOT_READY, "no program is open")
+        return build(_GuardedCaller(self, program), budget_s=P.int_param(params, "budget_s", 15, 2, 120))
 
     def current_program(self) -> str | None:
         """Relative path of the program that is open and ready, else None."""

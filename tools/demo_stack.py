@@ -31,6 +31,8 @@ def build_program(n=40):
     for i in range(n):
         addr = 0x401000 + i * 0x100
         callees = [addr + 0x100] if i % 3 != 2 and i + 1 < n else []
+        if i % 5 == 0 and i + 3 < n:
+            callees += [addr + 0x200, addr + 0x300]
         funcs.append(fn(addr, size=64 + (i * 13) % 300, callees=callees, imports=["CreateFileW"] if i % 4 == 0 else [],
                         strings=[f"message {i}"], code=f"int f_{i}(int param_1)\n{{\n  return param_1 + {i};\n}}\n"))
     funcs.append(fn(0x4F0000, name="DllMain", size=200, callees=[0x401000]))
@@ -54,12 +56,21 @@ class Backend:
             r["functions"] = [{**f, "namespace": ""} for f in r["functions"]]
             return r
 
-        m = {n: (lambda q, n=n: p.call(n, q)) for n in ("call_graph", "analyze_function", "rename_function", "set_comment",
+        m = {n: (lambda q, n=n: p.call(n, q)) for n in ("call_graph", "function_refs", "analyze_function", "rename_function", "set_comment",
                                                           "rename_variable", "note_save", "notes_list", "program_info")}
         m.update(decompile=decompile, list_functions=list_functions,
                  journal_list=lambda q: {"total": len(p.journal), "entries": [
                      {"id": i + 1, "kind": j[0], "address": j[1], "old": j[2], "new": j[3], "source": j[4], "time": "2026-01-01T00:00:00", "undone": False}
                      for i, j in enumerate(reversed(p.journal))]})
+        imports = ["CreateFileW", "WriteFile", "ReadFile", "CloseHandle", "send", "recv", "WSAStartup", "RegOpenKeyExW", "RegSetValueExW",
+                   "CryptEncrypt", "CryptHashData", "OpenPrinterW", "StartDocPrinterW", "IsDebuggerPresent", "DeviceIoControl", "malloc", "free", "LoadLibraryW"]
+        m["list_imports"] = lambda q: {"total": len(imports), "offset": q.get("offset", 0), "imports": [
+            {"library": "KERNEL32.DLL", "name": n, "uses": 1 + (i * 7) % 11} for i, n in enumerate(imports)][q.get("offset", 0):q.get("offset", 0) + q.get("limit", 50)]}
+        m["pe_info"] = lambda q: {"is_dll": True, "machine": "x64", "subsystem": "Windows GUI", "dll_characteristics": ["DEP (NX)"],
+                                  "is_signed": False, "warnings": ["the .rsrc section has very high entropy (7.6)"],
+                                  "version_info": {"strings": {"CompanyName": "Acme Imaging", "ProductName": "Port Monitor"}}}
+        m["memory_map"] = lambda q: {"blocks": [{"name": ".text"}, {"name": ".data"}, {"name": ".rsrc"}], "warnings": [".data is writable and executable"]}
+        m["dangerous_calls"] = lambda q: {"total": 9, "apis": {"strcpy": 4, "sprintf": 3, "memcpy": 2}, "rows": []}
         m["program_info"] = lambda q: {"name": "demo.dll", "format": "PE", "language": "x86:LE:64", "compiler": "windows",
                                        "image_base": "0x400000", "function_count": len(p.f)}
         return m

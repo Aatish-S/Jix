@@ -697,6 +697,11 @@ def r_function_tables(r: dict) -> str:
     return "\n".join(out) + "\n"
 
 
+def r_overview(r: dict) -> str:
+    from .overview import render
+    return render(r)
+
+
 def build_tools() -> list[Tool]:
     t = Tool
     P = Param
@@ -705,6 +710,10 @@ def build_tools() -> list[Tool]:
           [], READ, "workspace_status", r_status, "Program status"),
         t("list_programs", "List the program files (exe, dll, so, apk, dex, jar ...) in the workspace folder, to pick one for open_program.",
           [P("all", "boolean", "true: list every file, not only program files")], READ, "workspace_list", r_programs, "List programs"),
+        t("get_overview",
+          "One-screen summary of the open program: what it is, how much of it is named, what its imports say it can do, memory/packing "
+          "warnings, how many risky calls there are, and suggested next steps. The best first call after open_program.",
+          [P("budget_s", "integer", "time budget in seconds (default 15)", lo=2, hi=120, default=15)], READ, "overview", r_overview, "Overview"),
         t("get_program_info", "Name, format, architecture and function count of the open program.", [], READ, "program_info",
           r_program_info, "Program info"),
         t("list_functions",

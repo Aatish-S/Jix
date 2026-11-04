@@ -13,6 +13,7 @@
 #include "highlight.h"
 #include "jsonrpc.h"
 #include "llm_proc.h"
+#include "palette.h"
 #include "mcp.h"
 #include "textview.h"
 #include "probe.h"
@@ -1211,6 +1212,33 @@ static void test_llm_proc(void)
     CHECK(!strcmp(lp_diagnose("everything is fine"), "") && !strcmp(lp_diagnose(NULL), ""));
 }
 
+static void test_palette(void)
+{
+    const char *labels[] = {"Open Folder...", "Auto-annotate unnamed functions", "Find I/O control codes (drivers)", "Scan for risky calls",
+                            "Scan for crypto constants", "Go to read_config_file", "Call graph of the selected function"};
+    int out[16], n;
+
+    CHECK(pal_score("", "anything") == 1 && pal_score(NULL, "x") == 1);
+    CHECK(pal_score("zzz", "Open Folder") == 0 && pal_score("open", NULL) == 0);
+    CHECK(pal_score("open", "Open Folder") > pal_score("folder", "Open Folder")); /* a match at the start beats one later */
+    CHECK(pal_score("FOLDER open", "Open Folder") > 0); /* any order, any case */
+    CHECK(pal_score("open zzz", "Open Folder") == 0); /* every word must match */
+    CHECK(pal_score("anno", "Auto-annotate") > 0 && pal_score("aa", "Auto-annotate") > 0); /* letters in order are a weaker match */
+    CHECK(pal_score("aa", "Auto-annotate") < pal_score("auto", "Auto-annotate"));
+    CHECK(pal_score("c", "x") == 0);
+
+    n = pal_rank(labels, 7, "scan", out, 16);
+    CHECK(n == 2 && out[0] == 3 && out[1] == 4); /* ties keep their order */
+    n = pal_rank(labels, 7, "crypto scan", out, 16);
+    CHECK(n == 1 && out[0] == 4);
+    n = pal_rank(labels, 7, "", out, 3);
+    CHECK(n == 3 && out[0] == 0 && out[2] == 2); /* empty query: the first ones, as listed */
+    n = pal_rank(labels, 7, "call", out, 16);
+    CHECK(n == 2 && out[0] == 6 && out[1] == 3); /* word at the start first, "calls" inside a longer label second */
+    CHECK(pal_rank(labels, 7, "nothing like this", out, 16) == 0);
+    CHECK(pal_rank(labels, 0, "x", out, 16) == 0);
+}
+
 int main(void)
 {
     test_textview();
@@ -1231,6 +1259,7 @@ int main(void)
     test_annotate_ui();
     test_bookmarks();
     test_llm_proc();
+    test_palette();
     printf(failures ? "%d FAILURES\n" : "unit: all passed\n", failures);
     return failures ? 1 : 0;
 }
