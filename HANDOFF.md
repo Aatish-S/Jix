@@ -1,3 +1,53 @@
+# Update: one-click setup, built-in model, dashboard and UI
+
+Added on top of everything below. **Run `Setup Jix.bat` on the Windows PC, then `Start Jix.bat`**: it installs Java, Ghidra, `llama-server` and a
+Qwen3 model sized to the GPU, configures Jix, and Jix then starts the model and the bridge itself (docs/setup.md).
+
+| Area | Files |
+|---|---|
+| Setup | `tools/setup_jix.py`, `Setup Jix.bat`, `Start Jix.bat`, `docs/setup.md` |
+| Built-in model | `src/llm_proc.c`, `main.c` (state machine, Settings > Built-in model, banner dot, File menu), provider 4 in `llm.c`, `settings.c` |
+| Structured output | `bridge/llm_client.py` (`schema=`, automatic fallback between server styles), `autoannotate.py` (answer schema, 0-100 confidence) |
+| Overview | `bridge/overview.py`, `overview` bridge method, `get_overview` MCP tool, dashboard in the code pane |
+| UI | Ctrl+K palette (`src/palette.c`), call-graph window, All/Named/Unnamed list filter, dimmed generated names, coverage in the status bar |
+| Batch | `bridge/batch.py` (`python -m bridge.batch`) |
+
+## Verified in the cloud session (no GPU, no Windows, no real llama-server)
+
+- Python 370 tests, C suites (ASan/UBSan), build: all pass. The settings.json that setup writes is read back by the **real C loader** (contract test).
+- Setup logic: hardware-to-model planning (every plan is checked to fit the memory it was made for), llama.cpp asset selection against old and new
+  naming schemes, downloads against a local server (redirects, resume after a dropped connection, server ignoring ranges, bad checksum), safe unzip.
+- **A real model, end to end**: Qwen3-0.6B (GGUF) through llama-cpp-python's OpenAI-compatible server, driven by Jix's client, annotator and
+  evaluation harness (24 functions from the corpus source), and setup's `--check` (start, wait, JSON answer). This found two real problems, now
+  fixed: generic JSON mode let the tiny model answer `{}`, and it reported `confidence: 100`. The 0.6B's *names* were poor, as expected; that says
+  nothing about the 8B.
+- `jix.exe` under Wine against a stand-in `llama-server` (`tests/c/fake_llama_server.c`): started with the right arguments, loading then ready,
+  chat streamed through the built-in provider, stopped when Jix quit, an occupied port explained, an already-running server reused. Also the
+  dashboard, palette, call graph, list filters and the new Settings section.
+
+## Please run on the Windows PC (what could not be checked here)
+
+1. `Setup Jix.bat`. Watch the plan it prints (GPU, model, context). GitHub (llama.cpp, Ghidra) and Adoptium URLs were **not reachable from the
+   sandbox**: the llama.cpp asset is discovered from the release API at run time, but that exact path has never run. If it fails it says what to
+   download by hand.
+2. The arguments Jix passes to the real `llama-server`: `-m -c -ngl -np --host --port --jinja -a`. They are long-standing flags but the real
+   binary has not seen them; if it rejects one, `File > Show Model Server Log` shows it and *Settings > Built-in model > Extra arguments* can
+   work around it. (`-c` is context x parallel because llama-server divides it among slots.)
+3. **Real tool calling with Qwen3 through `--jinja`**: tick *Agent mode* and run the three tasks in the model plan (entry-point callees, crypto
+   strings, IOCTL handlers). Jix also understands calls written as `<tool_call>` text. Record with `--trace`.
+4. Speed: tokens/s from `setup_jix.py --check`, and the time for a 25-function auto-annotation. If thinking makes it slow, set *Thinking: Off*.
+5. Structured output with the real server: `bridge/llm_client.py` tries `json_object`+`schema`, then OpenAI-style `json_schema`, then plain JSON.
+   Both llama-server forms are believed supported; only the first was seen working (llama-cpp-python).
+6. Then the earlier checklist below (live Ghidra tests, first evaluation).
+
+## Notes
+
+- **MiniCPM5-1B tool-use GGUF** (suggested as a separate tool model) was read, not run: self-reported ToolACE numbers (74.7% exact arguments),
+  custom `<function>` format, known filler after the call. Not used by default; worth an A/B only once the tool-calling conformance suite exists.
+- Not built yet (still open): the tool-calling conformance suite; parallel annotation (`-np` > 1); the Reasoner->Coder orchestrator in the window.
+
+---
+
 # Handoff: auto-annotation, evaluation harness, driver tools, UI
 
 Written in a cloud session with **no Ghidra and no model**. Everything here was run against fakes: an in-memory program that

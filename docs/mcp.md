@@ -83,6 +83,11 @@ round trips, and the scans give the same answer every time (no model involved).
 | `get_pe_info` | PE headers: DLL/EXE, machine, subsystem, ASLR/DEP/CFG, sections, directories, version strings (company, product, original file name), PDB path, signed/.NET, packer-style warnings. |
 | `get_type(name)` | Layout of a structure, an enum's values, a typedef's target. |
 
+### Overview
+
+`get_overview` is the best first call after `open_program`: what the program is, how much is named, what its imports say it can do,
+memory/packing warnings, risky-call counts and suggested next steps (it never decompiles, so it is quick).
+
 ### Driver tools
 
 | Tool | Question it answers |

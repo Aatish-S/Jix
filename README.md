@@ -18,7 +18,21 @@ clients refuse non-loopback hosts.
 | 2. MCP / LLM layer | `src/jsonrpc.c`, `mcp.c`, `llm.c`, `analysis.c` | cJSON; tools `refactor_binary_logic`, `flag_buffer_overflows` |
 | 3. Command Center | `src/main.c` | Nuklear + `nuklear_gdi.h`, three panes, no threads |
 
-## Run it (Windows 11)
+## Quick start (Windows 11)
+
+```
+Setup Jix.bat      once: installs Java, Ghidra, the model server and a model sized to your GPU, and configures Jix
+Start Jix.bat      Jix starts the model and the Ghidra bridge by itself; open a folder of binaries and go
+```
+
+Details, what it chooses for your hardware, and troubleshooting: [docs/setup.md](docs/setup.md). The manual route is below.
+
+When no function is selected the centre pane shows an **Overview** of the program (naming progress, what the imports say it can do,
+packing and memory warnings, risky-call counts, suggested next steps). **Ctrl+K** opens a command palette for every action and every
+function; *View > Call graph window* shows who calls the selected function and what it calls (click a box to go there); the function list
+filters All / Named / Unnamed and dims generated names. For a whole folder unattended: `python -m bridge.batch --workspace D:\drivers --out out`.
+
+## Run it by hand (Windows 11)
 
 1. **Bridge (Ghidra)** - needs JDK 21+, Ghidra 11.3+ and Python 3.10+. **Jix starts the bridge for you** when it opens
    (hidden, log in `%APPDATA%\Jix\bridge.log`) and stops it when it closes, so Ghidra is ready as soon as the window is.
@@ -34,7 +48,7 @@ clients refuse non-loopback hosts.
    Ghidra folder, port in use, no JDK) also appear in the analysis pane. To run it by hand instead, turn off auto-start and use
    `set GHIDRA_INSTALL_DIR=...` then `py -m bridge [binary | --workspace DIR]` (see `start_bridge.bat`).
    Analysis is cached per program in `%APPDATA%\Jix\ghidra_projects`; the last program is reopened on the next start.
-2. **Model** - install [Ollama](https://ollama.com), then e.g. `ollama pull qwen3:8b`.
+2. **Model** - `Setup Jix.bat` installs a built-in one. Or install [Ollama](https://ollama.com) and e.g. `ollama pull qwen3:8b`, or LM Studio.
    Check VRAM first (`nvidia-smi`): laptop RTX 4070 = 8 GB (use a 7-8B model at Q4_K_M), desktop = 12 GB.
 3. **UI** - build with MSYS2 MinGW-64 (`pacman -S mingw-w64-x86_64-gcc make`, then `make`) or download the CI
    artifact, then `build\jix.exe`. Options: `--workspace DIR`, `--model`, `--ctx`, `--bridge-port`, `--llm-port`,
