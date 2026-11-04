@@ -5,7 +5,7 @@ CC      ?= gcc
 WINCC   ?= x86_64-w64-mingw32-gcc
 CFLAGS  ?= -std=c99 -O2 -Wall -Wextra
 INC      = -Isrc -Ithird_party
-SRCS     = src/main.c src/netio.c src/jsonrpc.c src/mcp.c src/analysis.c src/bridge_client.c src/llm.c src/textview.c src/workspace.c src/settings.c src/probe.c src/highlight.c src/find.c src/bridge_proc.c src/agent.c third_party/cJSON.c
+SRCS     = src/main.c src/netio.c src/jsonrpc.c src/mcp.c src/analysis.c src/bridge_client.c src/llm.c src/textview.c src/workspace.c src/settings.c src/probe.c src/highlight.c src/find.c src/bridge_proc.c src/agent.c src/annotate_ui.c src/bookmarks.c third_party/cJSON.c
 
 # MSYS2/MinGW shells already have a native gcc targeting Windows.
 ifeq ($(OS),Windows_NT)

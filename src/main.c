@@ -32,6 +32,8 @@
 
 #include "agent.h"
 #include "analysis.h"
+#include "annotate_ui.h"
+#include "bookmarks.h"
 #include "bridge_client.h"
 #include "bridge_proc.h"
 #include "find.h"
@@ -113,9 +115,19 @@ typedef enum {
     ACT_SCAN_MEMORY,
     ACT_SCAN_RISKY,
     ACT_SCAN_CRYPTO,
+    ACT_SCAN_IOCTL,
+    ACT_SCAN_TABLES,
+    ACT_SCAN_IMPORTS,
+    ACT_SCAN_STRINGS,
+    ACT_SCAN_CALLTREE,
+    ACT_SCAN_REACH,
+    ACT_SCAN_HEX,
+    ACT_ANNOTATE,
+    ACT_BOOKMARK,
+    ACT_BOOKMARK_TAB,
     ACT_ESCAPE
 } Action;
-typedef enum { TAB_FILES, TAB_FUNCTIONS } LeftTab;
+typedef enum { TAB_FILES, TAB_FUNCTIONS, TAB_BOOKMARKS } LeftTab;
 
 /* Workspace: a folder of binaries on the bridge's machine, and the one program open in it. */
 typedef struct {
@@ -236,6 +248,21 @@ typedef struct {
     int has_overflow;
     char overflow_addr[24];
 
+    /* Auto-annotate window: names and summarises unnamed functions in the background, callees first */
+    int ann_open;
+    AnnOptions ann_opt;
+    char ann_max[12], ann_min[12];
+    AnnStatus ann_st;
+    cJSON *ann_recent;
+    int ann_inflight, ann_started, ann_was_running;
+    uint64_t ann_next_ms;
+    char ann_msg[240];
+
+    /* Bookmarks of the open program (kept in %APPDATA%\Jix) */
+    BookmarkList bm;
+    char bm_file[MAX_PATH];
+    int bm_sel;
+
     Workspace ws;
 
     char prompt[256];
@@ -253,6 +280,11 @@ static void request_report(void);
 static void undo_last_edit(void);
 static void list_ai_tools(void);
 static void run_scan(const char *title, const char *tool, const char *args_json);
+static void ann_reset(void);
+static void ann_toggle(void);
+static void bm_reload(void);
+static void bookmark_current(void);
+static void scan_current(const char *title, const char *tool, const char *fmt);
 
 /* ---- small helpers ------------------------------------------------------ */
 
@@ -547,6 +579,9 @@ static void clear_program_view(void)
     g.bar.cur_row = -1;
     g.cur_name[0] = g.cur_addr[0] = '\0';
     g.decompiling = 0;
+    bm_free(&g.bm);
+    g.bm_sel = -1;
+    ann_reset();
     free(g.orig_code);
     g.orig_code = NULL;
     show_code("Select a function from the list.", VIEW_ORIGINAL);
@@ -1053,6 +1088,16 @@ static void run_extra_action(Action a, int *dialog)
         run_scan("Crypto constants", "find_constants", "{\"preset\":\"crypto\",\"limit\":25}");
         run_scan("Crypto tables", "find_bytes", "{\"preset\":\"crypto\"}");
         break;
+    case ACT_SCAN_IOCTL: run_scan("I/O control codes", "find_ioctls", "{\"limit\":40}"); break;
+    case ACT_SCAN_TABLES: run_scan("Function-pointer tables", "find_function_tables", "{}"); break;
+    case ACT_SCAN_IMPORTS: run_scan("Imports", "list_imports", "{\"limit\":100}"); break;
+    case ACT_SCAN_STRINGS: run_scan("Strings", "search_strings", "{\"limit\":100}"); break;
+    case ACT_SCAN_CALLTREE: scan_current("Call tree", "get_call_tree", "{\"function\":\"%s\",\"direction\":\"callees\",\"depth\":3}"); break;
+    case ACT_SCAN_REACH: scan_current("Library functions reachable", "reachable_imports", "{\"function\":\"%s\"}"); break;
+    case ACT_SCAN_HEX: scan_current("Hex dump", "read_bytes", "{\"address\":\"%s\",\"length\":256}"); break;
+    case ACT_ANNOTATE: ann_toggle(); break;
+    case ACT_BOOKMARK: bookmark_current(); break;
+    case ACT_BOOKMARK_TAB: g.ws.tab = TAB_BOOKMARKS; break;
     case ACT_SAVE_REPORT:
         *dialog = 1;
         if (g.report_text) save_text("report", "jix-report.md", g.report_text);
@@ -1086,6 +1131,7 @@ static void run_extra_action(Action a, int *dialog)
                     "Ctrl+F   Find in code      F3 / Shift+F3  next / previous\n"
                     "Ctrl+G   Go to line, 0x address or function name\n"
                     "Alt+Left / Alt+Right   Back / forward through viewed functions\n"
+                    "Ctrl+D   Bookmark / un-bookmark the shown function\n"
                     "Ctrl+= / Ctrl+- / Ctrl+0   Zoom in / out / reset (Ctrl+wheel too)\n"
                     "Ctrl+,   Settings\n"
                     "Esc      Close the find bar or Settings",
@@ -1397,6 +1443,150 @@ static void list_ai_tools(void)
     chat_printf("Agent mode must be ticked to use them; Settings > AI agent controls approvals.\n\n");
 }
 
+/* ---- Auto-annotate: the bridge runs the batch; this window starts it, shows progress and lets you stop it ---- */
+
+static void ann_reset(void)
+{
+    cJSON_Delete(g.ann_recent);
+    g.ann_recent = NULL;
+    memset(&g.ann_st, 0, sizeof g.ann_st);
+    g.ann_inflight = g.ann_started = g.ann_was_running = 0;
+    g.ann_msg[0] = '\0';
+}
+
+static void ann_init(void)
+{
+    annotate_options_defaults(&g.ann_opt);
+    snprintf(g.ann_max, sizeof g.ann_max, "%d", g.ann_opt.max_functions);
+    snprintf(g.ann_min, sizeof g.ann_min, "%d", g.ann_opt.min_size);
+}
+
+static void ann_request_status(void)
+{
+    cJSON *p = cJSON_CreateObject();
+    cJSON_AddNumberToObject(p, "last", 12);
+    if (bridge_request(&g.bridge, BR_REQ_ANNOTATE, "annotate_status", p, "status") >= 0) g.ann_inflight = 1;
+}
+
+static void ann_start(void)
+{
+    char err[200];
+    cJSON *p;
+    if (!bridge_is_connected(&g.bridge) || !g.ws.program[0] || strcmp(g.ws.state, "ready") != 0) {
+        snprintf(g.ann_msg, sizeof g.ann_msg, "Open a program first (it must have finished loading).");
+        return;
+    }
+    g.ann_opt.max_functions = annotate_parse_count(g.ann_max, 25);
+    g.ann_opt.min_size = annotate_parse_count(g.ann_min, 16);
+    p = annotate_build_start(&g.settings.llm, &g.ann_opt, err, sizeof err);
+    if (!p) {
+        snprintf(g.ann_msg, sizeof g.ann_msg, "%s", err);
+        return;
+    }
+    if (bridge_request(&g.bridge, BR_REQ_ANNOTATE, "annotate_start", p, "start") >= 0) {
+        snprintf(g.ann_msg, sizeof g.ann_msg, "Starting...");
+        g.ann_started = 1;
+    }
+}
+
+static void ann_stop(void)
+{
+    if (bridge_request(&g.bridge, BR_REQ_ANNOTATE, "annotate_stop", NULL, "stop") >= 0) snprintf(g.ann_msg, sizeof g.ann_msg, "Stopping after the current function...");
+}
+
+static void ann_toggle(void)
+{
+    g.ann_open = !g.ann_open;
+    if (g.ann_open && bridge_is_connected(&g.bridge)) ann_request_status();
+}
+
+/* While the window is open and a run is going, ask the bridge how far it is about once a second. */
+static void ann_tick(void)
+{
+    if (!g.ann_open || g.ann_inflight || !bridge_is_connected(&g.bridge)) return;
+    if ((annotate_is_running(&g.ann_st) || g.ann_started) && nb_now_ms() >= g.ann_next_ms) {
+        g.ann_next_ms = nb_now_ms() + 1000u;
+        ann_request_status();
+    }
+}
+
+static void on_annotate_result(const char *tag, const JrResponse *resp)
+{
+    if (!strcmp(tag, "status")) g.ann_inflight = 0;
+    if (resp->is_error) {
+        snprintf(g.ann_msg, sizeof g.ann_msg, "%s", resp->message);
+        if (!strcmp(tag, "start")) g.ann_started = 0;
+        return;
+    }
+    if (!strcmp(tag, "start")) {
+        snprintf(g.ann_msg, sizeof g.ann_msg, "Running. Every change is journaled; Edit > Undo Last Edit (or the Notes window) reverts it.");
+        ann_request_status();
+        return;
+    }
+    if (!strcmp(tag, "stop")) {
+        ann_request_status();
+        return;
+    }
+    {
+        AnnStatus st;
+        const cJSON *recent = cJSON_GetObjectItemCaseSensitive(resp->result, "recent");
+        if (annotate_parse_status(resp->result, &st) != 0) return;
+        g.ann_st = st;
+        cJSON_Delete(g.ann_recent);
+        g.ann_recent = cJSON_IsArray(recent) ? cJSON_Duplicate(recent, 1) : NULL;
+        if (annotate_is_running(&st)) {
+            g.ann_started = 0;
+            g.ann_was_running = 1;
+        } else if (g.ann_was_running || g.ann_started) { /* it just ended */
+            g.ann_started = g.ann_was_running = 0;
+            snprintf(g.ann_msg, sizeof g.ann_msg, "%s: %d renamed, %d proposed, %d abstained, %d failed.",
+                     st.error[0] ? st.error : st.stopped[0] ? st.stopped : "done", st.renamed, st.proposed, st.abstained, st.failed);
+            if (st.renamed > 0) { /* names changed: reload the list */
+                funcs_reset();
+                g.list_gen++;
+                request_list_page(0);
+                g.nw_stale = 1;
+            }
+        }
+    }
+}
+
+/* ---- Bookmarks ---- */
+
+static void bm_reload(void)
+{
+    char name[160];
+    bm_file_name(g.program, name, sizeof name);
+    snprintf(g.bm_file, sizeof g.bm_file, "%s\\%s", g.data_dir, name);
+    bm_load(&g.bm, g.bm_file);
+    g.bm_sel = -1;
+}
+
+static void bookmark_current(void)
+{
+    int r;
+    if (!g.cur_addr[0]) {
+        set_status("Select a function first.");
+        return;
+    }
+    r = bm_toggle(&g.bm, g.cur_addr, g.cur_name);
+    if (r < 0) set_status("Could not add the bookmark (the list is full).");
+    else set_status(r ? "Bookmarked %s." : "Removed the bookmark of %s.", g.cur_name);
+    if (g.bm_file[0] && bm_save(&g.bm, g.bm_file) != 0) set_status("Could not save bookmarks to %s.", g.bm_file);
+}
+
+/* Run an analysis tool on the selected function and print it in the AI pane. */
+static void scan_current(const char *title, const char *tool, const char *fmt)
+{
+    char args[300];
+    if (!g.cur_addr[0]) {
+        set_status("Select a function first.");
+        return;
+    }
+    snprintf(args, sizeof args, fmt, g.cur_addr);
+    run_scan(title, tool, args);
+}
+
 /* Analyze menu: the app runs an analysis tool itself and prints the answer in the chat pane (no model involved). */
 static void run_scan(const char *title, const char *tool, const char *args_json)
 {
@@ -1490,7 +1680,7 @@ static void undo_last_edit(void)
     bridge_request(&g.bridge, BR_REQ_JOURNAL, "journal_list", p, "undo-last"); /* then undoes the newest live entry */
 }
 
-enum { CTX_NONE, CTX_OPEN, CTX_EXPLAIN, CTX_NAME, CTX_CALLERS, CTX_CALLEES, CTX_COPY };
+enum { CTX_NONE, CTX_OPEN, CTX_EXPLAIN, CTX_NAME, CTX_CALLERS, CTX_CALLEES, CTX_COPY, CTX_BOOKMARK };
 
 /* A context-menu choice on function `idx`: the app gathers the facts itself; the model only explains or names. */
 static void ctx_process(void)
@@ -1503,6 +1693,13 @@ static void ctx_process(void)
     if (idx < 0 || idx >= g.nfuncs) return;
     if (act == CTX_OPEN) {
         select_function(idx);
+        return;
+    }
+    if (act == CTX_BOOKMARK) {
+        int r = bm_toggle(&g.bm, g.funcs[idx].addr, g.funcs[idx].name);
+        if (r < 0) set_status("Could not add the bookmark (the list is full).");
+        else set_status(r ? "Bookmarked %s." : "Removed the bookmark of %s.", g.funcs[idx].name);
+        if (g.bm_file[0]) bm_save(&g.bm, g.bm_file);
         return;
     }
     if (act == CTX_COPY) {
@@ -1788,6 +1985,7 @@ static void on_bridge_event(BrEvent *ev)
         if (g.agent && agent_state(g.agent) == AG_TOOLS && agent_waiting_call(g.agent)[0]) /* its request is lost */
             agent_bridge_error(g.agent, agent_waiting_call(g.agent), "the Ghidra bridge disconnected");
         g.decompiling = 0;
+        g.ann_inflight = 0;
         g.ws.polling = g.ws.poll_inflight = 0;
         set_status("Bridge disconnected: %s (retrying)", ev->msg);
         break;
@@ -1861,6 +2059,10 @@ static void on_bridge_event(BrEvent *ev)
             on_scan_result(ev->tag, &ev->resp);
             break;
         }
+        if (ev->kind == BR_REQ_ANNOTATE) {
+            on_annotate_result(ev->tag, &ev->resp);
+            break;
+        }
         if (ev->kind == BR_REQ_ACTION) {
             if (ev->resp.is_error) set_status("%s", ev->resp.message);
             else on_action_result(ev->tag, ev->resp.result);
@@ -1923,6 +2125,7 @@ static void on_bridge_event(BrEvent *ev)
         } else if (ev->kind == BR_REQ_INFO && !ev->resp.is_error) {
             const cJSON *n = cJSON_GetObjectItemCaseSensitive(ev->resp.result, "name");
             if (cJSON_IsString(n)) snprintf(g.program, sizeof g.program, "%s", n->valuestring);
+            bm_reload();
         } else if (ev->kind == BR_REQ_LIST) {
             char tag[16];
             list_tag(tag, sizeof tag);
@@ -2062,6 +2265,7 @@ static void draw_lines(struct nk_context *ctx, TextView *tv, const char *id, flo
 #define TAB_ROW_H(row_h, sp) ((float)(row_h) + 4 + (sp)) /* the Files/Functions switch above each list */
 
 static void pane_functions(struct nk_context *ctx, int row_h);
+static void pane_bookmarks(struct nk_context *ctx, int row_h);
 
 static void shorten_left(const char *s, char *buf, size_t n, size_t keep)
 {
@@ -2135,13 +2339,66 @@ static void pane_files(struct nk_context *ctx, int row_h)
 
 static void pane_left(struct nk_context *ctx, int row_h)
 {
-    float ratio[2] = {0.5f, 0.5f};
-    int files = g.ws.tab == TAB_FILES, funcs = !files;
-    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 2, ratio);
+    float ratio[3] = {0.28f, 0.37f, 0.35f};
+    int files = g.ws.tab == TAB_FILES, funcs = g.ws.tab == TAB_FUNCTIONS, marks = g.ws.tab == TAB_BOOKMARKS;
+    char marks_label[32];
+    snprintf(marks_label, sizeof marks_label, g.bm.n ? "Marks (%d)" : "Marks", g.bm.n);
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 3, ratio);
     if (nk_selectable_label(ctx, "Files", NK_TEXT_CENTERED, &files) && files) g.ws.tab = TAB_FILES;
     if (nk_selectable_label(ctx, "Functions", NK_TEXT_CENTERED, &funcs) && funcs) g.ws.tab = TAB_FUNCTIONS;
+    if (nk_selectable_label(ctx, marks_label, NK_TEXT_CENTERED, &marks) && marks) g.ws.tab = TAB_BOOKMARKS;
     if (g.ws.tab == TAB_FILES) pane_files(ctx, row_h);
+    else if (g.ws.tab == TAB_BOOKMARKS) pane_bookmarks(ctx, row_h);
     else pane_functions(ctx, row_h);
+}
+
+static void pane_bookmarks(struct nk_context *ctx, int row_h)
+{
+    struct nk_rect r = nk_window_get_content_region(ctx);
+    struct nk_list_view v;
+    float sp = ctx->style.window.spacing.y;
+    char title[96];
+    int i;
+
+    snprintf(title, sizeof title, "%d bookmarks   (Ctrl+D marks the shown function)", g.bm.n);
+    nk_layout_row_dynamic(ctx, (float)row_h, 1);
+    nk_label(ctx, title, NK_TEXT_LEFT);
+    nk_layout_row_dynamic(ctx, r.h - 4 * ((float)row_h + sp) - TAB_ROW_H(row_h, sp) - 28, 1);
+    if (nk_list_view_begin(ctx, &v, "bmlist", NK_WINDOW_BORDER, row_h, g.bm.n)) {
+        nk_layout_row_dynamic(ctx, (float)row_h, 1);
+        for (i = v.begin; i < v.end && i < g.bm.n; i++) {
+            char label[260];
+            int sel = (i == g.bm_sel);
+            snprintf(label, sizeof label, "%s  %s%s%s", g.bm.items[i].addr, g.bm.items[i].name, g.bm.items[i].note[0] ? "  - " : "", g.bm.items[i].note);
+            if (nk_selectable_label(ctx, label, NK_TEXT_LEFT, &sel) && sel) {
+                int fi = find_func_by_addr(g.bm.items[i].addr);
+                g.bm_sel = i;
+                if (fi >= 0) select_function(fi);
+            }
+        }
+        nk_list_view_end(&v);
+    }
+    nk_layout_row_dynamic(ctx, (float)row_h, 1);
+    if (g.bm_sel >= 0 && g.bm_sel < g.bm.n) {
+        char note[120];
+        snprintf(note, sizeof note, "%s", g.bm.items[g.bm_sel].note);
+        nk_label(ctx, "Note:", NK_TEXT_LEFT);
+        if (nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, note, sizeof note, nk_filter_default) & NK_EDIT_COMMITED) {
+            /* committed with Enter */
+        }
+        if (strcmp(note, g.bm.items[g.bm_sel].note) != 0) {
+            bm_set_note(&g.bm, g.bm_sel, note);
+            if (g.bm_file[0]) bm_save(&g.bm, g.bm_file);
+        }
+        nk_layout_row_dynamic(ctx, (float)row_h + 2, 1);
+        if (nk_button_label(ctx, "Remove this bookmark")) {
+            bm_remove(&g.bm, g.bm_sel);
+            g.bm_sel = -1;
+            if (g.bm_file[0]) bm_save(&g.bm, g.bm_file);
+        }
+    } else {
+        nk_label(ctx, "Click a bookmark to open it and add a note.", NK_TEXT_LEFT);
+    }
 }
 
 static void pane_functions(struct nk_context *ctx, int row_h)
@@ -2960,10 +3217,90 @@ static void draw_notes(struct nk_context *ctx, int w, int h, int row_h)
     if (nk_window_is_closed(ctx, "notes") || nk_window_is_hidden(ctx, "notes")) g.nw_open = 0;
 }
 
+static void draw_annotate(struct nk_context *ctx, int w, int h, int row_h)
+{
+    float ww = w < 780 ? (float)w - 40 : 640, wh = h < 640 ? (float)h - 90 : 520;
+    struct nk_rect bounds = nk_rect((float)w * 0.22f + 70, 100, ww, wh);
+    if (!g.ann_open) return;
+    if (nk_begin_titled(ctx, "annotate", "Auto-annotate (callees first)", bounds,
+                        NK_WINDOW_BORDER | NK_WINDOW_MOVABLE | NK_WINDOW_SCALABLE | NK_WINDOW_TITLE | NK_WINDOW_CLOSABLE |
+                            NK_WINDOW_NO_SCROLLBAR)) {
+        struct nk_rect r = nk_window_get_content_region(ctx);
+        float rh = (float)row_h, sp = ctx->style.window.spacing.y;
+        float ratio[2] = {0.55f, 0.45f};
+        int running = annotate_is_running(&g.ann_st);
+        int can_start = !running && !g.ann_started;
+        nk_size cur = (nk_size)(annotate_fraction(&g.ann_st) * 1000.0f);
+        char line[400], prog[96];
+        const cJSON *e;
+
+        nk_layout_row_dynamic(ctx, rh * 3, 1);
+        nk_label_wrap(ctx, "Names and summarises the functions that still have generated names, starting with the ones that call nothing "
+                           "else, so each prompt can say what the functions below it do. Uses the model chosen in Settings. Every "
+                           "change is journaled and can be undone.");
+        snprintf(line, sizeof line, "Model: %s (%s)", g.settings.llm.model[0] ? g.settings.llm.model : "none chosen",
+                 llm_provider_name(g.settings.llm.provider));
+        nk_layout_row_dynamic(ctx, rh, 1);
+        nk_label(ctx, line, NK_TEXT_LEFT);
+
+        if (!can_start) nk_widget_disable_begin(ctx);
+        nk_layout_row(ctx, NK_DYNAMIC, rh + 2, 2, ratio);
+        nk_label(ctx, "How many functions (0 = all)", NK_TEXT_LEFT);
+        nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.ann_max, sizeof g.ann_max, nk_filter_decimal);
+        nk_label(ctx, "Skip functions smaller than (bytes)", NK_TEXT_LEFT);
+        nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.ann_min, sizeof g.ann_min, nk_filter_decimal);
+        nk_layout_row_dynamic(ctx, rh + 2, 3);
+        nk_checkbox_label(ctx, "Dry run (propose only)", &g.ann_opt.dry_run);
+        nk_checkbox_label(ctx, "Write comments", &g.ann_opt.comments);
+        nk_checkbox_label(ctx, "Resume earlier run", &g.ann_opt.resume);
+        if (!can_start) nk_widget_disable_end(ctx);
+
+        nk_layout_row_dynamic(ctx, rh + 6, 2);
+        if (!can_start) nk_widget_disable_begin(ctx);
+        if (nk_button_label(ctx, g.ann_opt.dry_run ? "Start (dry run)" : "Start")) ann_start();
+        if (!can_start) nk_widget_disable_end(ctx);
+        if (can_start) nk_widget_disable_begin(ctx);
+        if (nk_button_label(ctx, "Stop")) ann_stop();
+        if (can_start) nk_widget_disable_end(ctx);
+
+        annotate_progress_text(&g.ann_st, prog, sizeof prog);
+        nk_layout_row_dynamic(ctx, rh + 2, 1);
+        nk_progress(ctx, &cur, 1000, NK_FIXED);
+        snprintf(line, sizeof line, "%s   renamed %d, proposed %d, abstained %d, failed %d, skipped %d   (%.0f s)", prog, g.ann_st.renamed,
+                 g.ann_st.proposed, g.ann_st.abstained, g.ann_st.failed, g.ann_st.skipped, g.ann_st.elapsed_s);
+        nk_layout_row_dynamic(ctx, rh, 1);
+        nk_label(ctx, line, NK_TEXT_LEFT);
+
+        {
+            /* what the rows above use, so the list of results gets the rest of the window */
+            float used = 3 * rh + rh + 2 * (rh + 2) + (rh + 2) + (rh + 6) + (rh + 2) + rh + 2 * rh + 12 * sp;
+            nk_layout_row_dynamic(ctx, r.h - used > 80 ? r.h - used : 80, 1);
+        }
+        if (nk_group_begin(ctx, "ann_recent", NK_WINDOW_BORDER)) {
+            nk_layout_row_dynamic(ctx, rh, 1);
+            if (!g.ann_recent || cJSON_GetArraySize(g.ann_recent) == 0) {
+                nk_label(ctx, "Latest results appear here.", NK_TEXT_LEFT);
+            } else {
+                cJSON_ArrayForEach(e, g.ann_recent)
+                {
+                    char entry[420];
+                    annotate_format_entry(e, entry, sizeof entry);
+                    nk_label(ctx, entry, NK_TEXT_LEFT);
+                }
+            }
+            nk_group_end(ctx);
+        }
+        nk_layout_row_dynamic(ctx, 2 * rh, 1);
+        nk_label_wrap(ctx, g.ann_msg);
+    }
+    nk_end(ctx);
+    if (nk_window_is_closed(ctx, "annotate") || nk_window_is_hidden(ctx, "annotate")) g.ann_open = 0;
+}
+
 /* The right-click menu of the function list: a small floating window (popups do not work inside scrolling lists). */
 static void draw_ctxmenu(struct nk_context *ctx, int w, int h, int row_h)
 {
-    float mw = 300, mh = 8.0f * ((float)row_h + 9) + 6, x = g.cm_x, y = g.cm_y;
+    float mw = 300, mh = 9.0f * ((float)row_h + 9) + 6, x = g.cm_x, y = g.cm_y;
     struct nk_rect rect;
     int ai_ok = g.agent && agent_state(g.agent) == AG_IDLE && !llm_busy(g.llm) && g.ws.program[0] && strcmp(g.ws.state, "ready") == 0;
     if (!g.cm_open) return;
@@ -2987,6 +3324,7 @@ static void draw_ctxmenu(struct nk_context *ctx, int w, int h, int row_h)
             {"Who calls this", CTX_CALLERS, 0},
             {"What does it call", CTX_CALLEES, 0},
             {"Copy address", CTX_COPY, 0},
+            {"Bookmark / remove bookmark", CTX_BOOKMARK, 0},
         };
         size_t i;
         nk_layout_row_dynamic(ctx, (float)row_h + 2, 1);
@@ -3075,10 +3413,11 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     }
 
     nk_layout_row_push(ctx, menu_w(ctx, "View"));
-    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 11.0f * (rh + 6) + 20))) {
+    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 12.0f * (rh + 6) + 20))) {
         nk_layout_row_dynamic(ctx, rh, 1);
         if (nk_menu_item_label(ctx, "Files tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FILES;
         if (nk_menu_item_label(ctx, "Functions tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FUNCTIONS;
+        menu_item(ctx, "Bookmarks tab", 1, ACT_BOOKMARK_TAB);
         if (nk_menu_item_label(ctx, g.ws.show_all ? "[x] Show all file types" : "[ ] Show all file types",
                                NK_TEXT_LEFT)) {
             g.ws.show_all = !g.ws.show_all;
@@ -3106,12 +3445,22 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     }
 
     nk_layout_row_push(ctx, menu_w(ctx, "Analyze"));
-    if (nk_menu_begin_label(ctx, "Analyze", NK_TEXT_LEFT, nk_vec2(540, 5.0f * (rh + 6) + 20))) {
+    if (nk_menu_begin_label(ctx, "Analyze", NK_TEXT_LEFT, nk_vec2(540, 16.0f * (rh + 6) + 20))) {
         nk_layout_row_dynamic(ctx, rh, 1);
+        menu_item(ctx, g.ann_open ? "[x] Auto-annotate unnamed functions (AI)..." : "[ ] Auto-annotate unnamed functions (AI)...", has_program, ACT_ANNOTATE);
+        nk_label(ctx, "Whole program", NK_TEXT_LEFT);
         menu_item(ctx, "What is this file? (PE facts)", has_program, ACT_SCAN_PE);
         menu_item(ctx, "Memory map and packing check", has_program, ACT_SCAN_MEMORY);
         menu_item(ctx, "Scan for risky calls (strcpy, sprintf ...)", has_program, ACT_SCAN_RISKY);
         menu_item(ctx, "Scan for crypto constants and tables", has_program, ACT_SCAN_CRYPTO);
+        menu_item(ctx, "Find I/O control codes (drivers)", has_program, ACT_SCAN_IOCTL);
+        menu_item(ctx, "Find function-pointer tables (vtables, dispatch)", has_program, ACT_SCAN_TABLES);
+        menu_item(ctx, "Imports (what the program calls)", has_program, ACT_SCAN_IMPORTS);
+        menu_item(ctx, "Strings", has_program, ACT_SCAN_STRINGS);
+        nk_label(ctx, "Selected function", NK_TEXT_LEFT);
+        menu_item(ctx, "Call tree (what it calls)", has_program && g.cur_addr[0], ACT_SCAN_CALLTREE);
+        menu_item(ctx, "Library functions it can reach", has_program && g.cur_addr[0], ACT_SCAN_REACH);
+        menu_item(ctx, "Hex dump of its first 256 bytes", has_program && g.cur_addr[0], ACT_SCAN_HEX);
         nk_label(ctx, "Results appear in the AI pane.", NK_TEXT_LEFT);
         nk_menu_end(ctx);
     }
@@ -3223,6 +3572,7 @@ static LRESULT CALLBACK wnd_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp)
             case 'S': a = ACT_SAVE_CODE; break;
             case 'F': a = ACT_FIND; break;
             case 'G': a = ACT_GOTO; break;
+            case 'D': a = ACT_BOOKMARK; break;
             case '0':
             case VK_NUMPAD0: a = ACT_ZOOM_RESET; break;
             case VK_OEM_PLUS:
@@ -3340,6 +3690,9 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         snprintf(g.exe_dir, sizeof g.exe_dir, "%s", exe);
     }
     SetUnhandledExceptionFilter(crash_filter);
+    ann_init();
+    bm_init(&g.bm);
+    g.bm_sel = -1;
     if (settings_load(st, g.settings_file) < 0) {
         set_status("Could not read %s; using defaults.", g.settings_file);
     }
@@ -3461,6 +3814,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         net = pump_network();
         bridge_keepalive(&g.bridge, 60000u); /* the bridge drops a connection that is silent for 5 minutes */
         ws_tick();
+        ann_tick();
         if (bridge_supervise()) redraw = 2;
         if (g.ag_answer) {
             ag_process_answer();
@@ -3479,6 +3833,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                 draw_ui(ctx, rc.right, rc.bottom, row_h);
                 draw_think(ctx, rc.right, rc.bottom, row_h);
                 draw_notes(ctx, rc.right, rc.bottom, row_h);
+                draw_annotate(ctx, rc.right, rc.bottom, row_h);
                 draw_ctxmenu(ctx, rc.right, rc.bottom, row_h);
                 draw_settings(ctx, rc.right, rc.bottom, row_h);
                 nk_gdi_render(th_c(TH_BG));

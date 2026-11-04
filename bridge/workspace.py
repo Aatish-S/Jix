@@ -92,6 +92,8 @@ TEXT_TOOLS = (
     "find_call_paths", "get_call_tree", "reachable_imports", "scan_dangerous_calls", "search_code", "find_constants",
     "find_bytes", "get_memory_map", "get_pe_info", "get_type", "set_function_signature", "create_struct", "retype_variable",
     "decode_ioctl", "find_ioctls", "find_function_tables",
+    # plain read-only tools the Analyze menu shows as text
+    "read_bytes", "list_imports", "search_strings",
 )
 
 def decode_ioctl(params: dict) -> dict:

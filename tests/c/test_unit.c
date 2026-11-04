@@ -6,6 +6,8 @@
 #include "agent.h"
 #include "anim.h"
 #include "analysis.h"
+#include "annotate_ui.h"
+#include "bookmarks.h"
 #include "bridge_proc.h"
 #include "find.h"
 #include "highlight.h"
@@ -929,6 +931,150 @@ static void test_agent_core(void)
     }
 }
 
+static void test_annotate_ui(void)
+{
+    LlmConfig c;
+    AnnOptions o;
+    AnnStatus st;
+    char err[120], buf[300];
+    cJSON *p, *r, *e, *llm, *opt;
+    char *text;
+
+    llm_config_defaults(&c);
+    annotate_options_defaults(&o);
+    c.model[0] = '\0';
+    CHECK(annotate_build_start(&c, &o, err, sizeof err) == NULL && strstr(err, "model"));
+
+    snprintf(c.model, sizeof c.model, "qwen3:8b");
+    p = annotate_build_start(&c, &o, err, sizeof err);
+    CHECK(p != NULL);
+    llm = cJSON_GetObjectItem(p, "llm");
+    opt = cJSON_GetObjectItem(p, "options");
+    CHECK(!strcmp(cJSON_GetObjectItem(llm, "model")->valuestring, "qwen3:8b"));
+    CHECK(!strcmp(cJSON_GetObjectItem(llm, "dialect")->valuestring, "ollama"));
+    CHECK(cJSON_GetObjectItem(llm, "port")->valueint == c.port);
+    CHECK(cJSON_GetObjectItem(llm, "api_key") == NULL && cJSON_GetObjectItem(llm, "path") == NULL);
+    CHECK(cJSON_GetObjectItem(opt, "max_functions")->valueint == 25);
+    CHECK(cJSON_IsTrue(cJSON_GetObjectItem(opt, "apply")) && cJSON_IsTrue(cJSON_GetObjectItem(opt, "comments")));
+    CHECK(cJSON_IsFalse(cJSON_GetObjectItem(p, "resume")));
+    cJSON_Delete(p);
+
+    llm_config_set_provider(&c, LLM_PROVIDER_CUSTOM);
+    snprintf(c.api_key, sizeof c.api_key, "sk-local");
+    snprintf(c.path, sizeof c.path, "/v1/chat/completions");
+    o.dry_run = 1;
+    o.max_functions = -5;
+    p = annotate_build_start(&c, &o, err, sizeof err);
+    llm = cJSON_GetObjectItem(p, "llm");
+    CHECK(!strcmp(cJSON_GetObjectItem(llm, "dialect")->valuestring, "openai"));
+    CHECK(!strcmp(cJSON_GetObjectItem(llm, "api_key")->valuestring, "sk-local"));
+    CHECK(!strcmp(cJSON_GetObjectItem(llm, "path")->valuestring, "/v1/chat/completions"));
+    CHECK(cJSON_IsFalse(cJSON_GetObjectItem(cJSON_GetObjectItem(p, "options"), "apply")));
+    CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(p, "options"), "max_functions")->valueint == 0);
+    text = cJSON_PrintUnformatted(p);
+    CHECK(text && strchr(text, '\n') == NULL);
+    free(text);
+    cJSON_Delete(p);
+
+    /* progress while running: the counts are at the top level */
+    r = cJSON_Parse("{\"state\":\"running\",\"phase\":\"annotating\",\"done\":30,\"total\":120,\"renamed\":25,\"abstained\":4,\"failed\":1,\"elapsed_s\":12.5}");
+    CHECK(annotate_parse_status(r, &st) == 0);
+    CHECK(annotate_is_running(&st) && st.done == 30 && st.total == 120 && st.renamed == 25 && st.abstained == 4 && st.failed == 1);
+    annotate_progress_text(&st, buf, sizeof buf);
+    CHECK(!strcmp(buf, "30 / 120"));
+    CHECK(annotate_fraction(&st) > 0.249f && annotate_fraction(&st) < 0.251f);
+    cJSON_Delete(r);
+
+    /* finished: counts and model usage are nested */
+    r = cJSON_Parse("{\"state\":\"done\",\"stopped\":\"finished\",\"counts\":{\"renamed\":7,\"proposed\":0,\"abstained\":2,\"failed\":0,\"skipped\":1},"
+                    "\"model_usage\":{\"requests\":10,\"prompt_tokens\":5000,\"completion_tokens\":300}}");
+    annotate_parse_status(r, &st);
+    CHECK(!annotate_is_running(&st) && st.renamed == 7 && st.skipped == 1 && st.requests == 10 && st.prompt_tokens == 5000);
+    CHECK(annotate_fraction(&st) == 1.0f);
+    CHECK(!strcmp(st.stopped, "finished"));
+    cJSON_Delete(r);
+
+    r = cJSON_Parse("{\"state\":\"running\",\"phase\":\"loading call graph\"}");
+    annotate_parse_status(r, &st);
+    annotate_progress_text(&st, buf, sizeof buf);
+    CHECK(!strcmp(buf, "loading call graph") && annotate_fraction(&st) == 0.0f);
+    cJSON_Delete(r);
+
+    CHECK(annotate_parse_status(NULL, &st) == -1 && st.state[0] == '\0');
+    r = cJSON_Parse("{\"state\":\"done\",\"done\":99,\"total\":10}");
+    annotate_parse_status(r, &st);
+    CHECK(annotate_fraction(&st) == 1.0f); /* never beyond the bar */
+    cJSON_Delete(r);
+
+    e = cJSON_Parse("{\"address\":\"0x00401000\",\"old_name\":\"FUN_00401000\",\"name\":\"read_config\",\"confidence\":0.85,\"summary\":\"Reads the config.\"}");
+    annotate_format_entry(e, buf, sizeof buf);
+    CHECK(!strcmp(buf, "0x00401000 FUN_00401000 -> read_config (0.85)  Reads the config."));
+    cJSON_Delete(e);
+    e = cJSON_Parse("{\"address\":\"0x00402000\",\"old_name\":\"FUN_00402000\",\"status\":\"abstained\",\"reason\":\"the model could not tell\"}");
+    annotate_format_entry(e, buf, 40); /* a short buffer is cut, not overrun */
+    CHECK(strlen(buf) < 40);
+    annotate_format_entry(e, buf, sizeof buf);
+    CHECK(strstr(buf, "[abstained: the model could not tell]") != NULL);
+    cJSON_Delete(e);
+
+    CHECK(annotate_parse_count("25", 7) == 25 && annotate_parse_count(" 8 ", 7) == 8 && annotate_parse_count("0", 7) == 0);
+    CHECK(annotate_parse_count("", 7) == 7 && annotate_parse_count("abc", 7) == 7 && annotate_parse_count("-3", 7) == 7);
+    CHECK(annotate_parse_count("12x", 7) == 7 && annotate_parse_count("99999999999", 7) == 7 && annotate_parse_count(NULL, 7) == 7);
+}
+
+static void test_bookmarks(void)
+{
+    BookmarkList b;
+    char name[160], path[260];
+    int i;
+    FILE *f;
+
+    bm_init(&b);
+    CHECK(bm_toggle(&b, "0x00401000", "main") == 1 && b.n == 1);
+    CHECK(bm_toggle(&b, "0x00402000", "parse") == 1 && b.n == 2);
+    CHECK(bm_find(&b, "0x00402000") == 1 && bm_find(&b, "0x1") == -1);
+    bm_set_note(&b, 1, "check the bounds");
+    CHECK(!strcmp(b.items[1].note, "check the bounds"));
+    CHECK(bm_toggle(&b, "0x00401000", "main") == 0 && b.n == 1 && !strcmp(b.items[0].addr, "0x00402000"));
+    bm_remove(&b, 99);
+    bm_remove(&b, -1);
+    CHECK(b.n == 1);
+
+    snprintf(path, sizeof path, "bm_test_%d.json", (int)(size_t)&b % 9973);
+    CHECK(bm_save(&b, path) == 0);
+    {
+        BookmarkList c;
+        bm_init(&c);
+        CHECK(bm_load(&c, path) == 0 && c.n == 1);
+        CHECK(!strcmp(c.items[0].name, "parse") && !strcmp(c.items[0].note, "check the bounds"));
+        bm_free(&c);
+    }
+    f = fopen(path, "wb");
+    fputs("[{\"address\":\"0x10\",\"name\":\"a\"},{\"name\":\"no address\"},{\"address\":\"0x10\",\"name\":\"dup\"},5]", f);
+    fclose(f);
+    CHECK(bm_load(&b, path) == 0 && b.n == 1 && !strcmp(b.items[0].name, "a")); /* bad and duplicate entries are dropped */
+    f = fopen(path, "wb");
+    fputs("{not an array", f);
+    fclose(f);
+    CHECK(bm_load(&b, path) == -1 && b.n == 0);
+    remove(path);
+    CHECK(bm_load(&b, "no_such_bookmarks_file.json") == 0 && b.n == 0);
+    CHECK(bm_save(&b, "/nonexistent-dir/x.json") == -1);
+
+    for (i = 0; i < BM_MAX + 5; i++) {
+        char a[24];
+        snprintf(a, sizeof a, "0x%08x", i);
+        if (bm_toggle(&b, a, "f") < 0) break;
+    }
+    CHECK(b.n == BM_MAX && bm_toggle(&b, "0xffffffff", "x") == -1);
+    bm_free(&b);
+
+    bm_file_name("a b/c\\d.dll", name, sizeof name);
+    CHECK(!strcmp(name, "bookmarks-a_b_c_d.dll.json"));
+    bm_file_name("", name, sizeof name);
+    CHECK(!strcmp(name, "bookmarks-program.json"));
+}
+
 int main(void)
 {
     test_textview();
@@ -945,6 +1091,8 @@ int main(void)
     test_agent_core();
     test_agent_analysis_tools();
     test_anim();
+    test_annotate_ui();
+    test_bookmarks();
     printf(failures ? "%d FAILURES\n" : "unit: all passed\n", failures);
     return failures ? 1 : 0;
 }
