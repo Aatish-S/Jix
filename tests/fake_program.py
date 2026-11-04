@@ -62,6 +62,13 @@ class FakeProgram:
              "thunk": x["thunk"], "callees": [self.hx(c) for c in x["callees"]], "imports": x["imports"]}
             for x in rows[off:off + lim]]}
 
+    def m_list_functions(self, p):
+        rows = sorted(self.f.values(), key=lambda x: x["addr"])
+        off, lim = p.get("offset", 0), min(p.get("limit", 500), 500)
+        return {"total": len(rows), "offset": off, "functions": [
+            {"name": x["name"], "address": self.hx(x["addr"]), "size": x["size"], "external": False, "thunk": x["thunk"]}
+            for x in rows[off:off + lim]]}
+
     def m_analyze_function(self, p):
         x = self._find(p["function"])
         return {"name": x["name"], "address": self.hx(x["addr"]), "signature": f"void {x['name']}(void)", "size": x["size"],

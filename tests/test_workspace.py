@@ -214,7 +214,11 @@ class ToolCallTest(unittest.TestCase):
         self.m["workspace_open"]({"path": str(self.root)})
 
     def open(self):
-        self.m["workspace_open_program"]({"path": "a.dll", "wait_seconds": 5})
+        self.m["workspace_open_program"]({"path": "a.dll"})
+        end = time.time() + 10
+        while self.m["workspace_status"]({})["state"] != "ready":  # loading happens on a worker thread
+            self.assertLess(time.time(), end, "program did not finish loading")
+            time.sleep(0.01)
 
     def test_a_read_only_tool_returns_the_rendered_text(self):
         self.open()
