@@ -302,9 +302,10 @@ class SettingsContractTest(unittest.TestCase):
         got = self.load(data)
         self.assertEqual((got["provider"], got["host"], got["port"], got["path"]), ("3", "127.0.0.1", "8088", "/v1/chat/completions"))
         self.assertEqual((got["model"], got["num_ctx"], got["builtin_autostart"], got["gpu_layers"], got["parallel"]), ("qwen3-8b", str(plan.ctx), "1", "99", "1"))
-        self.assertEqual((got["llama_server"], got["model_path"]), ("C:/jix/runtime/llama/llama-server.exe", "C:/jix/runtime/models/m.gguf"))
+        P = lambda x: str(Path(x))  # noqa: E731  (Windows writes backslashes)
+        self.assertEqual((got["llama_server"], got["model_path"]), (P("C:/jix/runtime/llama/llama-server.exe"), P("C:/jix/runtime/models/m.gguf")))
         self.assertEqual((got["ghidra_dir"], got["java_home"], got["bridge_dir"], got["python"]),
-                         ("C:/jix/runtime/ghidra/ghidra_x", "C:/jix/runtime/jdk/jdk-21", "C:/jix", "C:/jix/.venv/Scripts/python.exe"))
+                         (P("C:/jix/runtime/ghidra/ghidra_x"), P("C:/jix/runtime/jdk/jdk-21"), P("C:/jix"), P("C:/jix/.venv/Scripts/python.exe")))
         self.assertEqual((got["reasoner"], got["agent_mode"], got["bridge_autostart"], got["valid"]), ("qwen3-8b", "1", "1", "1"))
 
     @unittest.skipUnless(shutil.which("gcc"), "needs gcc")
@@ -334,7 +335,7 @@ class CheckTest(unittest.TestCase):
         import socket
         srv = socket.socket()
         srv.bind(("127.0.0.1", 0))  # any free port: the check must not depend on 8088 being free on this machine
-        srv.listen(1)
+        srv.listen(16)  # a backlog of 1 is full after the first unaccepted connection on Windows, which refuses the next
         port = srv.getsockname()[1]
         real = S.BUILTIN_PORT
         S.BUILTIN_PORT = port
