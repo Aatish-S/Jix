@@ -17,8 +17,11 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 from . import ctypes_parse as C
+from . import diffing as DF
 from . import graph
+from . import ioctl as IO
 from . import pe as PE
+from . import tables as TB
 from . import protocol as P
 from . import triage as T
 
@@ -62,6 +65,9 @@ class AnalysisMixin:
     def analysis_methods(self) -> dict:
         return {
             "call_graph": self.call_graph,
+            "find_ioctls": self.find_ioctls,
+            "function_tables": self.function_tables,
+            "function_fingerprints": self.function_fingerprints,
             "call_paths": self.call_paths,
             "call_tree": self.call_tree,
             "reachable_imports": self.reachable_imports,
@@ -219,6 +225,142 @@ class AnalysisMixin:
                     "imports": [n[1] for n in callees if n[0] == "x"],
                 })
             return {"total": len(rows), "offset": offset, "functions": out}
+
+    # -- driver and printer-driver helpers -------------------------------------------------------------------------------
+
+    def find_ioctls(self, params: dict) -> dict:
+        """I/O control codes used as instruction operands, grouped by value, with the function that handles the most of them.
+
+        params: function (str, limit the search), device_type (int or 0x..., also report that device type's smaller codes),
+                min_confidence ('known' | 'likely' | 'possible'), start (str address, to continue), time_budget_s (int, 25),
+                limit (int, 60)
+        """
+        func_ref, start_ref = P.str_param(params, "function"), P.str_param(params, "start")
+        level = P.str_param(params, "min_confidence") or "likely"
+        if level not in ("known", "likely", "possible"):
+            raise P.BridgeError(P.INVALID_PARAMS, "'min_confidence' must be known, likely or possible")
+        device = params.get("device_type")
+        try:
+            device = None if device in (None, "") else T.parse_int(str(device))
+        except ValueError as e:
+            raise P.BridgeError(P.INVALID_PARAMS, str(e))
+        if level == "possible" and device is None:
+            raise P.BridgeError(P.INVALID_PARAMS, "min_confidence 'possible' needs a device_type (e.g. 0x18 for printers)")
+        limit = P.int_param(params, "limit", 60, 1, MAX_ROWS)
+        stop = self._deadline(P.int_param(params, "time_budget_s", 25, 1, 120))
+        with self._lock:
+            listing = self._program.getListing()
+            fm = self._program.getFunctionManager()
+            if func_ref is not None:
+                func = self._resolve_ref(func_ref)
+                self._no_code(func)
+                it = listing.getInstructions(func.getBody(), True)
+            elif start_ref is not None:
+                it = listing.getInstructions(self._address_of(start_ref), True)
+            else:
+                it = listing.getInstructions(True)
+            hits: list = []
+            scanned, next_addr = 0, None
+            for ins in it:
+                scanned += 1
+                if scanned % 512 == 0 and stop():
+                    next_addr = _hex(ins.getAddress().getOffset())
+                    break
+                for i in range(ins.getNumOperands()):
+                    sc = ins.getScalar(i)
+                    if sc is None or int(sc.bitLength()) > 32:
+                        continue
+                    raw = int(sc.getValue()) & 0xFFFFFFFF
+                    if IO.classify(raw, device) is None:
+                        continue
+                    fn = fm.getFunctionContaining(ins.getAddress())
+                    hits.append((raw, _hex(ins.getAddress().getOffset()), str(fn.getName()) if fn is not None else None))
+            out = IO.summarize(hits, level, device)
+            out["ioctls"] = out["ioctls"][:limit]
+            out.update(scanned=scanned, next_start=next_addr, truncated_to=limit if len(out["ioctls"]) == limit else None)
+            return out
+
+    def function_tables(self, params: dict) -> dict:
+        """Tables of function pointers in the program's data (vtables, COM interfaces, dispatch and callback tables) and
+        (index, function) record tables such as a display or printer driver's DRVFN array.
+
+        params: kind ('any' | 'pointers' | 'indexed'), min_length (int, 3), limit (int, 25), time_budget_s (int, 30)
+        """
+        kind = P.str_param(params, "kind") or "any"
+        if kind not in ("any", "pointers", "indexed"):
+            raise P.BridgeError(P.INVALID_PARAMS, "'kind' must be any, pointers or indexed")
+        min_len = P.int_param(params, "min_length", 3, 2, 64)
+        limit = P.int_param(params, "limit", 25, 1, 100)
+        stop = self._deadline(P.int_param(params, "time_budget_s", 30, 1, 120))
+        kinds = ("pointers", "indexed") if kind == "any" else (kind,)
+        with self._lock:
+            index = self._get_function_index()
+            entries = {int(f["address"], 16): f["name"] for f in index if not f["external"]}
+            ptr = int(self._program.getDefaultPointerSize())
+            mem = self._program.getMemory()
+            blocks, skipped = [], 0
+            for b in mem.getBlocks():
+                if not b.isInitialized() or b.isExecute() or b.isOverlay() or int(b.getSize()) > (64 << 20):
+                    continue
+                if stop():
+                    skipped += 1
+                    continue
+                try:
+                    blocks.append((int(b.getStart().getOffset()), self._read_mem(int(b.getStart().getOffset()), int(b.getSize()))))
+                except Exception:
+                    skipped += 1
+            found = TB.find_tables(blocks, entries.__contains__, ptr_size=ptr, min_len=min_len, kinds=kinds)
+            fm = self._program.getFunctionManager()
+            rows = []
+            for t in found[:limit]:
+                row = TB.describe(t, lambda a: entries.get(a, f"0x{a:08x}"))
+                refs = []
+                try:
+                    space = self._program.getAddressFactory().getDefaultAddressSpace()
+                    for r in self._refs_to(space.getAddress(t.address)):
+                        fn = fm.getFunctionContaining(r.getFromAddress())
+                        refs.append({"from": _hex(r.getFromAddress().getOffset()), "function": str(fn.getName()) if fn is not None else None})
+                        if len(refs) >= 4:
+                            break
+                except Exception:
+                    pass
+                row["referenced_from"] = refs
+                rows.append(row)
+            return {"pointer_size": ptr, "total": len(found), "tables": rows, "blocks_skipped": skipped}
+
+    def function_fingerprints(self, params: dict) -> dict:
+        """Position-independent fingerprints of a page of functions, for matching two builds of a program (diffing.py).
+
+        params: offset (int, 0), limit (int, 200), time_budget_s (int, 60)
+        """
+        offset = P.int_param(params, "offset", 0, 0, 1 << 31)
+        limit = P.int_param(params, "limit", 200, 1, 1000)
+        stop = self._deadline(P.int_param(params, "time_budget_s", 60, 1, 300))
+        with self._lock:
+            index = [f for f in self._get_function_index() if not f["external"]]
+            listing = self._program.getListing()
+            uses = self._import_uses()
+            rows = []
+            for f in index[offset : offset + limit]:
+                if stop():
+                    break
+                off = int(f["address"], 16)
+                func = self._gfunc(off)
+                mnemonics, strings, seen = [], [], set()
+                for ins in listing.getInstructions(func.getBody(), True):
+                    if len(mnemonics) < 3000:
+                        mnemonics.append(str(ins.getMnemonicString()))
+                    if len(strings) < 20:
+                        for r in ins.getReferencesFrom():
+                            to = r.getToAddress()
+                            if to.isMemoryAddress() and to.getOffset() not in seen:
+                                seen.add(to.getOffset())
+                                data = listing.getDataAt(to)
+                                if data is not None and data.hasStringValue():
+                                    strings.append(str(data.getValue()))
+                callees = [n[1] for n in self._g_callees(("f", off)) if n[0] == "f"]
+                rows.append(DF.fingerprint(off, f["name"], f["size"], mnemonics, sorted(uses.get(off, ())), strings, callees, f["thunk"]))
+            return {"total": len(index), "offset": offset, "count": len(rows), "functions": rows}
 
     def _node_for(self, text: str) -> tuple:
         try:

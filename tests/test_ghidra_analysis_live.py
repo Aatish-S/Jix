@@ -100,7 +100,57 @@ class GhidraAnalysisLiveTest(unittest.TestCase):
         self.assertTrue(exports, "the sample has no entry point")
         return next((e for e in exports if e["name"].lower() == "entry"), exports[0])
 
+    def test_driver_tools_run_on_a_real_program(self):
+        r = self.call("find_ioctls", time_budget_s=20)
+        self.assertGreater(r["scanned"], 0)
+        for e in r["ioctls"]:
+            self.assertIn(e["confidence"], ("known", "likely"))
+        t = self.call("function_tables", time_budget_s=20)
+        self.assertIn(t["pointer_size"], (4, 8))
+        for tab in t["tables"]:
+            self.assertGreaterEqual(tab["distinct_targets"], 2)
+        fp = self.call("function_fingerprints", limit=20)
+        self.assertGreater(fp["count"], 0)
+        self.assertEqual(fp["functions"][0]["hash"], self.call("function_fingerprints", limit=1)["functions"][0]["hash"])
+        self.assertEqual(self.call("decode_ioctl", value="0x222000")["device_name"], "UNKNOWN")
+
     # -- call graph -----------------------------------------------------------------------------------------------------
+
+    def test_whole_program_call_graph_agrees_with_per_function_callees(self):
+        g = self.call("call_graph", limit=400)
+        self.assertGreater(g["total"], 0)
+        self.assertEqual(g["offset"], 0)
+        addrs = {f["address"] for f in g["functions"]}
+        self.assertTrue(all(not f["external"] for f in g["functions"]))
+        # every edge points at a function the program has, and a sample of functions agrees with get_callees
+        known = {f["address"] for f in self.call("list_functions", limit=500)["functions"]}
+        for f in g["functions"]:
+            for c in f["callees"]:
+                self.assertIn(c, known | addrs, f"{f['name']} -> {c}")
+        for f in [f for f in g["functions"] if f["callees"]][:5]:
+            direct = {r["address"] for r in self.call("function_refs", function=f["address"], direction="callees", limit=200)["functions"]
+                      if not r["address"].startswith("EXTERNAL")}
+            self.assertTrue(set(f["callees"]) <= direct | addrs, f["name"])
+        second = self.call("call_graph", offset=1, limit=2)
+        self.assertEqual(second["functions"][0]["address"], g["functions"][1]["address"])
+
+    def test_batch_annotation_dry_run_with_a_scripted_model_changes_nothing(self):
+        from bridge import autoannotate as A
+
+        class Llm:
+            requests = prompt_tokens = completion_tokens = 0
+
+            def chat(self, messages, json_mode=False, max_tokens=None):
+                from bridge.llm_client import Reply
+                return Reply(text='{"name": "probe_function", "confidence": 0.9, "summary": "Probe."}')
+
+        caller = type("C", (), {"call": lambda self, m, p: self_m[m](p)})()
+        self_m = self.m
+        before = self.call("journal_list", limit=1)["total"]
+        res = A.Annotator(caller, Llm(), A.AnnotateConfig(apply=False, max_functions=3, min_size=16)).run()
+        self.assertEqual(res["stopped"], "finished")
+        self.assertGreaterEqual(res["counts"]["proposed"] + res["counts"]["skipped"] + res["counts"]["abstained"], 1)
+        self.assertEqual(self.call("journal_list", limit=1)["total"], before)
 
     def test_reachable_imports_from_the_entry_point(self):
         e = self.entry()

@@ -262,7 +262,7 @@ class ToolCallTest(unittest.TestCase):
         tools = {t.name: t for t in MT.build_tools()}
         for name in W.TEXT_TOOLS:
             self.assertIn(name, tools)
-            self.assertIn(tools[name].method, W.PROGRAM_METHODS, name)
+            self.assertIn(tools[name].method, W.PROGRAM_METHODS + tuple(W.PROGRAMLESS_METHODS), name)
 
 
 if __name__ == "__main__":

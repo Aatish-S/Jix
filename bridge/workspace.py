@@ -68,6 +68,9 @@ PROGRAM_METHODS = (
     "set_comment",
     # deeper analysis and type edits (ghidra_analysis.py)
     "call_graph",
+    "find_ioctls",
+    "function_tables",
+    "function_fingerprints",
     "call_paths",
     "call_tree",
     "reachable_imports",
@@ -88,7 +91,22 @@ PROGRAM_METHODS = (
 TEXT_TOOLS = (
     "find_call_paths", "get_call_tree", "reachable_imports", "scan_dangerous_calls", "search_code", "find_constants",
     "find_bytes", "get_memory_map", "get_pe_info", "get_type", "set_function_signature", "create_struct", "retype_variable",
+    "decode_ioctl", "find_ioctls", "find_function_tables",
 )
+
+def decode_ioctl(params: dict) -> dict:
+    """Split an I/O control code into its fields (needs no program). params: value (str: 0x... or decimal)"""
+    from . import ioctl as IO
+    from . import triage as T
+
+    raw = P.str_param(params, "value", required=True)
+    try:
+        return IO.decode(T.parse_int(raw))
+    except ValueError as e:
+        raise P.BridgeError(P.INVALID_PARAMS, str(e))
+
+
+PROGRAMLESS_METHODS = {"decode_ioctl": decode_ioctl}  # answered without an open program
 
 Opener = Callable[[Path], "tuple[Any, Callable[[], None]]"]
 
@@ -165,6 +183,7 @@ class ProgramManager:
             "workspace_open_program": self.workspace_open_program,
             "workspace_close_program": self.workspace_close_program,
             "tool_call": self.tool_call,
+            **PROGRAMLESS_METHODS,
         }
         for name in PROGRAM_METHODS:
             m[name] = self._delegate(name)
@@ -211,7 +230,8 @@ class ProgramManager:
         if edit:
             source = params.get("source", "agent")
             bridge_params["source"] = source if source in ("user", "agent", "agent-auto") else "agent"
-        result = self._delegate(tool.method)(bridge_params)
+        run = PROGRAMLESS_METHODS.get(tool.method) or self._delegate(tool.method)
+        result = run(bridge_params)
         return {"text": MT.clip(tool.render(result)), "edit": edit}
 
     def workspace_open(self, params: dict) -> dict:

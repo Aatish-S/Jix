@@ -652,6 +652,51 @@ def r_queue(r: dict) -> str:
     return "\n".join(out) + "\n"
 
 
+# ---- driver tools ----------------------------------------------------------------------------------------------------------
+
+
+def r_decode_ioctl(r: dict) -> str:
+    name = f" = {r['name']}" if r.get("name") else ""
+    return (f"{r['hex']}{name}\n  device type {r['device_type']:#x} ({r['device_name']}), function {r['function']:#x}"
+            f"{' (vendor-defined range)' if r.get('vendor_function') else ''}, method {r['method']}, access {r['access']}\n")
+
+
+def r_ioctls(r: dict) -> str:
+    rows = r.get("ioctls", [])
+    if not rows:
+        tail = f" Continue from {r['next_start']}." if r.get("next_start") else ""
+        return f"No I/O control codes found ({r.get('scanned', 0)} instructions scanned).{tail}\n"
+    out = [f"{len(rows)} I/O control codes ({r.get('scanned', 0)} instructions scanned):"]
+    for e in rows:
+        label = f" {e['name']}" if e.get("name") else ""
+        out.append(f"{e['hex']}{label} [{e['confidence']}] {e['device_name']} func {e['function']:#x} {e['method']} {e['access']}")
+        for u in e.get("uses", [])[:4]:
+            out.append(f"    at {u['address']} in {clean(u.get('function') or '(no function)', 60)}")
+    if r.get("dispatchers"):
+        out.append("Functions that use the most distinct codes (likely dispatchers):")
+        out.extend(f"  {clean(d['function'], 60)}: {d['distinct_codes']}" for d in r["dispatchers"][:5])
+    if r.get("next_start"):
+        out.append(f"(time budget reached; continue with start={r['next_start']})")
+    return "\n".join(out) + "\n"
+
+
+def r_function_tables(r: dict) -> str:
+    rows = r.get("tables", [])
+    if not rows:
+        return "No tables of function pointers found.\n"
+    out = [f"{len(rows)} of {r.get('total', len(rows))} tables of function pointers ({r.get('pointer_size')}-byte pointers):"]
+    for t in rows:
+        out.append(f"{t['address']} {t['kind']}: {t['entries']} entries, {t['distinct_targets']} distinct functions")
+        for e in t["first_entries"]:
+            idx = f"index {e['index']}" if e.get("index") is not None else f"slot {e['slot']}"
+            out.append(f"    {idx}: {clean(e['name'], 60)} ({e['target']})")
+        if t.get("truncated"):
+            out.append("    ...")
+        for ref in t.get("referenced_from", []):
+            out.append(f"    referenced from {ref['from']} in {clean(ref.get('function') or '(no function)', 60)}")
+    return "\n".join(out) + "\n"
+
+
 def build_tools() -> list[Tool]:
     t = Tool
     P = Param
@@ -772,6 +817,27 @@ def build_tools() -> list[Tool]:
            P("limit", "integer", "most matches to return (default 20)", lo=1, hi=100, default=20)],
           READ, "find_bytes", r_bytes, "Find bytes"),
         # -- program facts
+        t("decode_ioctl",
+          "Split a Windows I/O control code (IOCTL / FSCTL) into device type, function code, transfer method and access. "
+          "Works without a program.",
+          [P("value", "string", "the code, 0x... or decimal", required=True, max_len=40)], READ, "decode_ioctl", r_decode_ioctl, "Decode an IOCTL"),
+        t("find_ioctls",
+          "Find I/O control codes used as constants in the program, grouped by value, with where each is used and which functions use the "
+          "most distinct codes (the request dispatchers of a driver or port monitor). By default only codes in the vendor function range "
+          "(0x800+) and documented codes are reported; pass device_type (e.g. 0x18 printer, 0x22 unknown) with min_confidence=possible to "
+          "also see smaller codes of that device type.",
+          [P("function", "string", "only search inside this function", max_len=128),
+           P("device_type", "string", "device type for smaller codes, e.g. 0x18", max_len=20),
+           P("min_confidence", "string", "known, likely (default) or possible", enum=("known", "likely", "possible")),
+           P("start", "string", "continue from this address (from the previous answer)", max_len=40), _limit(60)],
+          READ, "find_ioctls", r_ioctls, "Find IOCTL codes"),
+        t("find_function_tables",
+          "Find tables of function pointers in the program's data: C++ vtables, COM interfaces, driver dispatch tables, callback arrays, "
+          "and (index, function) tables such as a display or printer driver's DRVFN array. Shows each table's entries and where it is "
+          "referenced from, which names a handler by its slot.",
+          [P("kind", "string", "any (default), pointers or indexed", enum=("any", "pointers", "indexed")),
+           P("min_length", "integer", "fewest entries in a table (default 3)", lo=2, hi=64, default=3), _limit(25)],
+          READ, "function_tables", r_function_tables, "Find function tables"),
         t("get_memory_map",
           "The program's memory blocks (sections): address range, read/write/execute, and entropy (bits per byte; close to 8 means "
           "compressed, encrypted or packed). Warns about writable+executable blocks.",
