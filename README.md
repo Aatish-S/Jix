@@ -30,7 +30,7 @@ Details, what it chooses for your hardware, and troubleshooting: [docs/setup.md]
 When no function is selected the centre pane shows an **Overview** of the program (naming progress, what the imports say it can do,
 packing and memory warnings, risky-call counts, suggested next steps). **Ctrl+K** opens a command palette for every action and every
 function; *View > Call graph window* shows who calls the selected function and what it calls (click a box to go there); the function list
-filters All / Named / Unnamed and dims generated names. For a whole folder unattended: `python -m bridge.batch --workspace D:\drivers --out out`.
+filters All / Named / Unnamed and dims generated names. To find out whether your model can be trusted to call tools on its own, run `Test Model.bat` ([docs/conformance.md](docs/conformance.md)). For a whole folder unattended: `python -m bridge.batch --workspace D:\drivers --out out`.
 
 ## Run it by hand (Windows 11)
 

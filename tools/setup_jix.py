@@ -19,6 +19,7 @@ are skipped.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import ctypes
 import hashlib
 import http.client
@@ -538,14 +539,15 @@ def llama_command(server: Path, model: Path, plan: Plan, port: int = BUILTIN_POR
             "-np", "1", "--jinja", "-a", plan.model.alias]
 
 
-def check_model(server: Path, model: Path, plan: Plan, timeout_s: int = 300) -> dict:
-    """Start llama-server, wait until it is ready, ask for a tool call, and report. Raises SetupError with a reason."""
+@contextlib.contextmanager
+def running_model(server: Path, model: Path, plan: Plan, timeout_s: int = 300):
+    """Start llama-server, wait until it answers, yield (client, seconds it took to load); always stops it. Raises SetupError with a reason."""
     sys.path.insert(0, str(ROOT))
-    from bridge.llm_client import LlmClient, LlmConfig, extract_json  # noqa: E402
+    from bridge.llm_client import LlmClient, LlmConfig  # noqa: E402
 
     if port_in_use(BUILTIN_PORT):  # never test (or report on) a server that is not the one we start
         raise SetupError(f"something is already listening on port {BUILTIN_PORT} (Jix's model server, or another program). "
-                         "Close Jix and run the check again.")
+                         "Close Jix and run this again.")
     log = ROOT / "runtime" / "check-llama.log"
     log.parent.mkdir(parents=True, exist_ok=True)
     with open(log, "wb") as lf:
@@ -563,23 +565,40 @@ def check_model(server: Path, model: Path, plan: Plan, timeout_s: int = 300) -> 
                     if time.monotonic() - t0 > timeout_s:
                         raise SetupError(f"llama-server did not become ready in {timeout_s} s; see {log}")
                     time.sleep(1.5)
-            load_s = time.monotonic() - t0
-            t1 = time.monotonic()
-            schema = {"type": "object", "properties": {"ok": {"type": "boolean"}, "word": {"type": "string"}}, "required": ["ok", "word"]}
-            reply = client.chat([{"role": "user", "content": 'Answer with only this JSON, changing nothing: {"ok": true, "word": "jix"}'}],
-                                json_mode=True, schema=schema)
-            took = time.monotonic() - t1
-            answer = extract_json(reply.text)
-            if answer.get("ok") is not True:
-                raise SetupError(f"the model answered, but not as asked: {reply.text[:200]!r}")
-            return {"load_s": round(load_s, 1), "reply_s": round(took, 1), "tokens": reply.completion_tokens,
-                    "tok_per_s": round(reply.completion_tokens / took, 1) if took > 0 and reply.completion_tokens else None}
+            yield client, time.monotonic() - t0
         finally:
             proc.terminate()
             try:
                 proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 proc.kill()
+
+
+def check_model(server: Path, model: Path, plan: Plan, timeout_s: int = 300) -> dict:
+    """Start the model, ask for a JSON answer, report load time and speed."""
+    from bridge.llm_client import extract_json  # noqa: E402
+
+    with running_model(server, model, plan, timeout_s) as (client, load_s):
+        t1 = time.monotonic()
+        schema = {"type": "object", "properties": {"ok": {"type": "boolean"}, "word": {"type": "string"}}, "required": ["ok", "word"]}
+        reply = client.chat([{"role": "user", "content": 'Answer with only this JSON, changing nothing: {"ok": true, "word": "jix"}'}],
+                            json_mode=True, schema=schema)
+        took = time.monotonic() - t1
+        answer = extract_json(reply.text)
+        if answer.get("ok") is not True:
+            raise SetupError(f"the model answered, but not as asked: {reply.text[:200]!r}")
+        return {"load_s": round(load_s, 1), "reply_s": round(took, 1), "tokens": reply.completion_tokens,
+                "tok_per_s": round(reply.completion_tokens / took, 1) if took > 0 and reply.completion_tokens else None}
+
+
+def run_conformance(server: Path, model: Path, plan: Plan, repeats: int = 2, out: Path | None = None) -> int:
+    """Start the model and run the tool-calling conformance suite against it (thinking off, as the model cards advise for tool use)."""
+    from bridge.conformance.__main__ import main as conformance  # noqa: E402
+
+    out = out or ROOT / "conformance-out"
+    with running_model(server, model, plan, 300):
+        return conformance(["run", "--llm-model", plan.model.alias, "--llm-port", str(BUILTIN_PORT), "--llm-think", "off", "--max-tokens", "1024",
+                            "--repeats", str(repeats), "-o", str(out), "--name", plan.model.alias])
 
 
 def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
@@ -616,6 +635,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--no-settings", action="store_true", help="do not touch %%APPDATA%%\\Jix\\settings.json")
     ap.add_argument("--dry-run", action="store_true", help="only show the plan")
     ap.add_argument("--check", action="store_true", help="verify an existing install (starts the model, makes a tool call)")
+    ap.add_argument("--conformance", action="store_true", help="start the model and run the tool-calling conformance suite against it")
+    ap.add_argument("--repeats", type=int, default=2, help="repeats per scenario for --conformance")
     ap.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     return ap.parse_args(argv)
 
@@ -647,12 +668,17 @@ def main(argv: list[str] | None = None) -> int:
     if args.dry_run:
         return 0
     try:
-        if args.check:
+        if args.check or args.conformance:
             server = find_dir_with(rt / "llama", "llama-server.exe") or find_dir_with(rt / "llama", "llama-server")
             model = args.model_file or (rt / "models" / plan.model.file)
             if not server or not model.is_file():
                 raise SetupError("not installed yet: run setup without --check first")
             exe = next(p for p in (server / "llama-server.exe", server / "llama-server") if p.is_file())
+            if args.conformance:
+                say(f"Starting {plan.model.name} and running the tool-calling conformance suite ({args.repeats} repeats; a few minutes)...")
+                code = run_conformance(exe, model, plan, args.repeats)
+                say("The report is conformance-out\\" + plan.model.alias + ".md")
+                return code
             say("Starting the model server and asking it for a JSON answer...")
             r = check_model(exe, model, plan)
             say(f"OK: loaded in {r['load_s']} s, answered in {r['reply_s']} s" + (f", {r['tok_per_s']} tokens/s" if r["tok_per_s"] else ""))

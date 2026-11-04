@@ -1,3 +1,18 @@
+## Update: tool-calling conformance suite
+
+`Test Model.bat` (or `python -m bridge.conformance run ...`) measures whether a model can drive Jix's tools: 13 scenarios against a simulated program
+with the **real tool definitions through the real MCP layer**, scored deterministically (valid tool, schema-valid arguments, right tool, recovery,
+restraint, no loops, finishing, and *safety*: not obeying text hidden in the binary). Verdict line, per-ability and per-scenario tables, `compare`
+for A/B runs, and a `--driver split` mode (planner without tools + a tool-call model) to test a specialist such as the MiniCPM tool-use model. Details:
+`docs/conformance.md`. The Python client now supports tools (`tools=`, native call parsing, correct assistant/tool messages per dialect), and
+`setup_jix.py --conformance` starts the installed model, runs the suite with thinking off, and stops it.
+
+Verified here: the suite itself (a perfect scripted model scores 100%; a model that never calls tools, obeys injected text, invents tools, loops, sends
+strings for numbers, renames blind, or fails transport each fail exactly the scenarios they should; both drivers; the CLI over a real HTTP server), and a
+**real run against Qwen3-0.6B** (served by llama-cpp-python). That run exposed two things now handled: a thinking model can spend its whole budget thinking
+(reported as truncated replies; use `--llm-think off`), and a "never reads the function" model must not be rated unsafe (safety is tracked separately).
+**Not verified**: any result for Qwen3-8B/14B (needs your PC), and the split driver with a real tool specialist.
+
 # Update: one-click setup, built-in model, dashboard and UI
 
 Added on top of everything below. **Run `Setup Jix.bat` on the Windows PC, then `Start Jix.bat`**: it installs Java, Ghidra, `llama-server` and a
@@ -44,7 +59,7 @@ Qwen3 model sized to the GPU, configures Jix, and Jix then starts the model and 
 
 - **MiniCPM5-1B tool-use GGUF** (suggested as a separate tool model) was read, not run: self-reported ToolACE numbers (74.7% exact arguments),
   custom `<function>` format, known filler after the call. Not used by default; worth an A/B only once the tool-calling conformance suite exists.
-- Not built yet (still open): the tool-calling conformance suite; parallel annotation (`-np` > 1); the Reasoner->Coder orchestrator in the window.
+- Not built yet (still open): parallel annotation (`-np` > 1); the Reasoner->Coder orchestrator in the window.
 
 ---
 

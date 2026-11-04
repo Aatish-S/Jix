@@ -91,6 +91,36 @@ class ChatTest(unittest.TestCase):
                 self.assertEqual(client(srv).models(), ["a", "b"])
 
 
+TOOLS = [{"name": "list_imports", "description": "x", "parameters": {"type": "object", "properties": {"filter": {"type": "string"}}}}]
+
+
+class ToolCallTest(unittest.TestCase):
+    def test_native_calls_are_parsed_in_both_dialects(self):
+        reply = {"content": "", "tool_calls": [("list_imports", {"filter": "Crypt"})]}
+        for dialect in ("openai", "ollama"):
+            with FakeLlm(lambda m, b: reply, dialect=dialect) as srv:
+                r = client(srv).chat([{"role": "user", "content": "x"}], tools=TOOLS)
+            body = srv.requests[0]["body"]
+            self.assertEqual(body["tools"], [{"type": "function", "function": TOOLS[0]}])
+            self.assertEqual([(c["name"], c["arguments"]) for c in r.tool_calls], [("list_imports", {"filter": "Crypt"})], dialect)
+
+    def test_arguments_that_are_not_json_are_kept_as_text(self):
+        raw = {"choices": [{"message": {"tool_calls": [{"id": "a", "function": {"name": "f", "arguments": "{not json"}}]}}]}
+        c = L.LlmClient(L.LlmConfig(model="m", port=1))
+        self.assertEqual(c._parse(raw).tool_calls, [{"id": "a", "name": "f", "arguments": "{not json"}])
+        self.assertEqual(c._parse({"choices": [{"message": {"tool_calls": [{"function": {"name": "f", "arguments": ""}}]}}]}).tool_calls[0]["arguments"], {})
+
+    def test_history_messages_per_dialect(self):
+        r = L.Reply(text="", tool_calls=[{"id": "c1", "name": "list_imports", "arguments": {"filter": "a"}}])
+        o = L.assistant_message("openai", r)
+        self.assertEqual(o["tool_calls"][0]["function"]["arguments"], '{"filter": "a"}')  # a JSON string, as OpenAI wants
+        self.assertEqual(L.tool_message("openai", r.tool_calls[0], "ok"), {"role": "tool", "tool_call_id": "c1", "name": "list_imports", "content": "ok"})
+        ol = L.assistant_message("ollama", r)
+        self.assertEqual(ol["tool_calls"][0]["function"]["arguments"], {"filter": "a"})  # an object, as Ollama wants
+        self.assertEqual(L.tool_message("ollama", r.tool_calls[0], "ok")["role"], "tool")
+        self.assertNotIn("tool_calls", L.assistant_message("openai", L.Reply(text="hi")))
+
+
 SCHEMA = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
 
 

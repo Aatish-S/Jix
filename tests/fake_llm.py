@@ -41,6 +41,14 @@ class FakeLlm:
                 out = outer.respond(body.get("messages", []), body)
                 if isinstance(out, dict) and "status" in out:
                     return self._send(out["status"], out.get("body", {"error": "boom"}))
+                if isinstance(out, dict) and "tool_calls" in out:  # a scripted reply that calls tools: {"content": str, "tool_calls": [(name, args)]}
+                    calls = [{"id": f"call_{i}", "type": "function", "function": {"name": n, "arguments": json.dumps(a) if outer.dialect != "ollama" else a}}
+                             for i, (n, a) in enumerate(out["tool_calls"])]
+                    if outer.dialect == "ollama":
+                        return self._send(200, {"message": {"role": "assistant", "content": out.get("content", ""), "tool_calls": [{"function": c["function"]} for c in calls]},
+                                                "done": True, "done_reason": "stop"})
+                    return self._send(200, {"choices": [{"message": {"role": "assistant", "content": out.get("content", ""), "tool_calls": calls},
+                                                         "finish_reason": "tool_calls"}], "usage": {"prompt_tokens": 10, "completion_tokens": 5}})
                 if outer.dialect == "ollama":
                     return self._send(200, {"message": {"role": "assistant", "content": out}, "done": True,
                                             "done_reason": "stop", "prompt_eval_count": 10, "eval_count": 5})

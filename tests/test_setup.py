@@ -351,6 +351,31 @@ class CheckTest(unittest.TestCase):
         self.assertFalse(S.port_in_use(54321))
 
 
+class ConformanceHookTest(unittest.TestCase):
+    def test_setup_runs_the_suite_against_the_model_with_thinking_off(self):
+        import contextlib as cl
+        from unittest import mock
+
+        started = []
+
+        @cl.contextmanager
+        def fake_running(server, model, plan, timeout_s=300):
+            started.append((server, model))
+            yield object(), 1.0
+            started.append("stopped")
+        seen = {}
+        with mock.patch.object(S, "running_model", fake_running), \
+                mock.patch("bridge.conformance.__main__.main", lambda argv: seen.setdefault("argv", argv) and 0):
+            code = S.run_conformance(Path("llama-server"), Path("m.gguf"), S.plan_for(nv(8)), repeats=3, out=Path("o"))
+        self.assertEqual(code, 0)
+        self.assertEqual(started[-1], "stopped")  # the model server is always stopped again
+        argv = seen["argv"]
+        self.assertEqual(argv[0], "run")
+        self.assertEqual(argv[argv.index("--llm-think") + 1], "off")
+        self.assertEqual(argv[argv.index("--repeats") + 1], "3")
+        self.assertEqual(argv[argv.index("--llm-model") + 1], "qwen3-8b")
+
+
 class CommandTest(unittest.TestCase):
     def test_llama_command(self):
         plan = S.plan_for(nv(8))

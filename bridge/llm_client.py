@@ -75,6 +75,7 @@ class Reply:
     prompt_tokens: int = 0
     completion_tokens: int = 0
     raw: dict = field(default_factory=dict)
+    tool_calls: list = field(default_factory=list)  # [{"id", "name", "arguments": dict | str (raw text when it is not JSON)}]
 
     @property
     def truncated(self) -> bool:
@@ -91,16 +92,19 @@ class LlmClient:
     # -- public ----------------------------------------------------------------------------------------------------
 
     def chat(self, messages: list[dict], *, json_mode: bool = False, max_tokens: int | None = None,
-             temperature: float | None = None, schema: dict | None = None) -> Reply:
+             temperature: float | None = None, schema: dict | None = None, tools: list[dict] | None = None) -> Reply:
         """One reply. With ``schema`` the answer is constrained to that JSON schema where the server can do it.
 
         Servers disagree on how to ask: llama-server and llama-cpp-python take {"type": "json_object", "schema": ...}, LM Studio and
         OpenAI take {"type": "json_schema", "json_schema": {...}}. They are tried in turn (remembering the one that worked), then
         plain JSON mode, so the caller never has to know which server it is talking to.
         """
-        if schema is not None and self.cfg.dialect == DIALECT_OPENAI:
+        if schema is not None and tools is None and self.cfg.dialect == DIALECT_OPENAI:
             return self._chat_structured(messages, schema, max_tokens, temperature)
-        return self._chat_once(self._body(messages, json_mode or schema is not None, max_tokens, temperature))
+        body = self._body(messages, json_mode or schema is not None, max_tokens, temperature)
+        if tools:
+            body["tools"] = [{"type": "function", "function": t} for t in tools]  # same shape for Ollama and OpenAI-style servers
+        return self._chat_once(body)
 
     _STRUCTURED = ("json_object+schema", "json_schema", "json_object")
 
@@ -229,7 +233,44 @@ class LlmClient:
             usage = (int(u.get("prompt_tokens") or 0), int(u.get("completion_tokens") or 0))
         text, inline = strip_thinking(text)
         return Reply(text=text, reasoning=(reasoning + ("\n" + inline if inline else "")).strip(), finish=finish,
-                     prompt_tokens=usage[0], completion_tokens=usage[1], raw=data)
+                     prompt_tokens=usage[0], completion_tokens=usage[1], raw=data, tool_calls=_native_calls(msg))
+
+
+def _native_calls(msg: dict) -> list[dict]:
+    """The tool calls a server reported in its own structured field (OpenAI: arguments is a JSON *string*; Ollama: an object)."""
+    out = []
+    for i, c in enumerate(msg.get("tool_calls") or []):
+        if not isinstance(c, dict):
+            continue
+        fn = c.get("function") or {}
+        args = fn.get("arguments", {})
+        if isinstance(args, str):
+            try:
+                parsed = json.loads(args) if args.strip() else {}
+                args = parsed if isinstance(parsed, dict) else args
+            except ValueError:
+                pass  # left as the raw text: the caller can see that the model's arguments were not JSON
+        out.append({"id": str(c.get("id") or f"call_{i}"), "name": str(fn.get("name", "")), "arguments": args})
+    return out
+
+
+def assistant_message(dialect: str, reply: "Reply") -> dict:
+    """The assistant turn to put back into the conversation after ``reply`` (so a server sees its own calls)."""
+    msg: dict = {"role": "assistant", "content": reply.text}
+    if reply.tool_calls:
+        if dialect == DIALECT_OLLAMA:
+            msg["tool_calls"] = [{"function": {"name": c["name"], "arguments": c["arguments"] if isinstance(c["arguments"], dict) else {}}} for c in reply.tool_calls]
+        else:
+            msg["tool_calls"] = [{"id": c["id"], "type": "function", "function": {
+                "name": c["name"], "arguments": c["arguments"] if isinstance(c["arguments"], str) else json.dumps(c["arguments"])}} for c in reply.tool_calls]
+    return msg
+
+
+def tool_message(dialect: str, call: dict, text: str) -> dict:
+    """The result of one call, as the server expects to see it."""
+    if dialect == DIALECT_OLLAMA:
+        return {"role": "tool", "content": text, "tool_name": call["name"]}
+    return {"role": "tool", "tool_call_id": call["id"], "name": call["name"], "content": text}
 
 
 def strip_thinking(text: str) -> tuple[str, str]:
