@@ -604,9 +604,11 @@ def run_conformance(server: Path, model: Path, plan: Plan, repeats: int = 2, out
 def port_in_use(port: int, host: str = "127.0.0.1") -> bool:
     import socket
 
-    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-        s.settimeout(1.0)
-        return s.connect_ex((host, port)) == 0
+    try:  # create_connection: a plain connect_ex on a socket with a timeout can answer "would block" on Windows
+        with socket.create_connection((host, port), timeout=1.0):
+            return True
+    except OSError:
+        return False
 
 
 def tail(path: Path, n: int = 12) -> str:

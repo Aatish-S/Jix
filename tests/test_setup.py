@@ -276,11 +276,11 @@ class SettingsContractTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.tmp = Path(tempfile.mkdtemp())
-        cls.exe = cls.tmp / "settings_dump"
+        cls.exe = cls.tmp / ("settings_dump.exe" if os.name == "nt" else "settings_dump")
         srcs = [str(ROOT / "src" / n) for n in ("netio.c", "jsonrpc.c", "mcp.c", "analysis.c", "llm.c", "settings.c")] + [str(ROOT / "third_party" / "cJSON.c")]
         cls.ok = shutil.which("gcc") is not None and subprocess.run(
             ["gcc", "-std=c99", "-D_DEFAULT_SOURCE", f"-I{ROOT / 'src'}", f"-I{ROOT / 'third_party'}", str(ROOT / "tests/c/settings_dump.c")] + srcs
-            + ["-o", str(cls.exe), "-lm"], capture_output=True).returncode == 0
+            + ["-o", str(cls.exe)] + (["-lws2_32", "-lcrypt32"] if os.name == "nt" else ["-lm"]), capture_output=True).returncode == 0
 
     @classmethod
     def tearDownClass(cls):

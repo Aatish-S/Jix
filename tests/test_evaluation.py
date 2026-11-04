@@ -24,6 +24,15 @@ from fake_program import FakeProgram, fn  # noqa: E402
 from test_autoannotate import ScriptedLlm, ans  # noqa: E402
 
 
+def _gcc_makes_elf():
+    """MinGW's gcc (Windows runners) writes PE files; this test needs ELF."""
+    try:
+        out = subprocess.run(["gcc", "-dumpmachine"], capture_output=True, text=True).stdout.lower()
+    except OSError:
+        return False
+    return not any(w in out for w in ("mingw", "windows", "cygwin", "msys"))
+
+
 class TruthTest(unittest.TestCase):
     def test_json_forms(self):
         self.assertEqual(T.from_json('{"0x401000": "main", "4198400": "x"}'), {0x401000: "main", 4198400: "x"})
@@ -46,7 +55,7 @@ class TruthTest(unittest.TestCase):
 """
         self.assertEqual(T.from_msvc_map(text), {0x401000: "_main", 0x401040: "?Read@Parser@@QAEHXZ"})
 
-    @unittest.skipUnless(shutil.which("gcc") and shutil.which("nm") and shutil.which("strip"), "needs gcc, nm and strip")
+    @unittest.skipUnless(shutil.which("gcc") and shutil.which("nm") and shutil.which("strip") and _gcc_makes_elf(), "needs an ELF-producing gcc, nm and strip")
     def test_elf_symbol_table_matches_nm_and_stripped_files_are_refused(self):
         with tempfile.TemporaryDirectory() as d:
             src = Path(d, "a.c")
