@@ -91,8 +91,45 @@ class LlmClient:
     # -- public ----------------------------------------------------------------------------------------------------
 
     def chat(self, messages: list[dict], *, json_mode: bool = False, max_tokens: int | None = None,
-             temperature: float | None = None) -> Reply:
-        body = self._body(messages, json_mode, max_tokens, temperature)
+             temperature: float | None = None, schema: dict | None = None) -> Reply:
+        """One reply. With ``schema`` the answer is constrained to that JSON schema where the server can do it.
+
+        Servers disagree on how to ask: llama-server and llama-cpp-python take {"type": "json_object", "schema": ...}, LM Studio and
+        OpenAI take {"type": "json_schema", "json_schema": {...}}. They are tried in turn (remembering the one that worked), then
+        plain JSON mode, so the caller never has to know which server it is talking to.
+        """
+        if schema is not None and self.cfg.dialect == DIALECT_OPENAI:
+            return self._chat_structured(messages, schema, max_tokens, temperature)
+        return self._chat_once(self._body(messages, json_mode or schema is not None, max_tokens, temperature))
+
+    _STRUCTURED = ("json_object+schema", "json_schema", "json_object")
+
+    def _chat_structured(self, messages: list[dict], schema: dict, max_tokens: int | None, temperature: float | None) -> Reply:
+        modes = list(self._STRUCTURED)
+        if getattr(self, "_mode", None) in modes:  # the one that worked last time first
+            modes.remove(self._mode)
+            modes.insert(0, self._mode)
+        last: LlmError | None = None
+        for mode in modes:
+            body = self._body(messages, True, max_tokens, temperature)
+            if mode == "json_object+schema":
+                body["response_format"] = {"type": "json_object", "schema": schema}
+            elif mode == "json_schema":
+                body["response_format"] = {"type": "json_schema", "json_schema": {"name": "answer", "strict": True, "schema": schema}}
+            try:
+                reply = self._chat_once(body)
+            except LlmError as e:
+                last = e
+                if e.retryable and "cannot reach" in str(e):
+                    raise  # the server is down: another response format will not help
+                if "HTTP 4" not in str(e) and "HTTP 5" not in str(e):
+                    raise
+                continue  # the server did not like this form of the request: try the next
+            self._mode = mode
+            return reply
+        raise last or LlmError("no usable response format")
+
+    def _chat_once(self, body: dict) -> Reply:
         last: LlmError | None = None
         for attempt in range(self.cfg.retries + 1):
             try:
@@ -134,6 +171,8 @@ class LlmClient:
                 body["think"] = c.think
             return body
         body = {"model": c.model, "messages": messages, "stream": False, "temperature": temp, "max_tokens": mt}
+        if c.think is not None:  # llama-server switches Qwen3-style reasoning in the chat template; other servers ignore the field
+            body["chat_template_kwargs"] = {"enable_thinking": bool(c.think)}
         if json_mode:
             body["response_format"] = {"type": "json_object"}
         return body

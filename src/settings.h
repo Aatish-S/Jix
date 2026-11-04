@@ -26,6 +26,13 @@ typedef struct {
     char ghidra_dir[260];  /* "" = detect (GHIDRA_INSTALL_DIR, Downloads, C:\ghidra*, ...) */
     char python_cmd[260];  /* "" = <bridge folder>\.venv\Scripts\python.exe, else "python" */
     char bridge_dir[260];  /* "" = the folder holding bridge/ near the exe */
+    char java_home[260];   /* "" = whatever Java is on PATH; else a JDK 21+ folder (the one setup downloaded) */
+    int builtin_autostart; /* provider "Built-in model": start llama-server with the app and stop it with the app */
+    char llama_server[260]; /* "" = find llama-server near jix.exe (runtime\llama) */
+    char model_path[260];   /* "" = the first .gguf in runtime\models */
+    int llama_gpu_layers;   /* layers on the GPU: 99 = all, 0 = CPU only */
+    int llama_parallel;     /* concurrent requests the server handles (each gets context/parallel) */
+    char llama_extra[160];  /* extra llama-server arguments, as typed */
     char last_root[520];   /* last program opened: reopened on the next start */
     char last_program[200];
     LlmConfig llm;

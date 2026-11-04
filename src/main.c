@@ -39,6 +39,7 @@
 #include "find.h"
 #include "highlight.h"
 #include "llm.h"
+#include "llm_proc.h"
 #include "mcp.h"
 #include "probe.h"
 #include "settings.h"
@@ -63,6 +64,9 @@ typedef struct {
 
 typedef enum { BAR_NONE, BAR_FIND, BAR_GOTO } BarMode;
 
+/* the built-in model server (llama-server) that Jix starts */
+enum { LP_OFF = 0, LP_CHECK, LP_STARTING, LP_READY, LP_FAILED, LP_MISSING };
+
 /* The Settings window edits a draft copy; nothing changes until Apply / Save. */
 typedef struct {
     int open;
@@ -74,6 +78,8 @@ typedef struct {
     char err[240];
     char note[160]; /* "Saved." etc. */
     char ghidra_found[520], bridge_found[520], python_found[300]; /* what auto-detection resolves to */
+    char gpu[8], par[8];                                           /* built-in model: GPU layers, parallel requests */
+    char server_found[520], model_found[520];
     char detect_key[800];                                         /* the inputs those results belong to */
     int ghidra_ok, bridge_ok;
 } SettingsUi;
@@ -125,6 +131,9 @@ typedef enum {
     ACT_ANNOTATE,
     ACT_BOOKMARK,
     ACT_BOOKMARK_TAB,
+    ACT_LLM_RESTART,
+    ACT_LLM_LOG,
+    ACT_SETTINGS_APPLY_LLM,
     ACT_ESCAPE
 } Action;
 typedef enum { TAB_FILES, TAB_FUNCTIONS, TAB_BOOKMARKS } LeftTab;
@@ -229,6 +238,11 @@ typedef struct {
     int ag_awaiting, ag_answer; /* an edit waits for approval; the answer button pressed (1 yes, 2 no, 3 allow all) */
 
     BridgeProc bp;       /* the Ghidra bridge we launched, if any */
+    BridgeProc lp;       /* the built-in model server we launched, if any */
+    Probe probe_builtin;
+    int lp_state, lp_attempted, lp_reported;
+    uint64_t lp_probe_at, lp_started_ms;
+    char lp_msg[480];
     int bp_attempted, bp_reported;
     uint64_t start_ms;
     char exe_dir[MAX_PATH], data_dir[MAX_PATH]; /* data_dir: %APPDATA%\Jix */
@@ -283,6 +297,8 @@ static void run_scan(const char *title, const char *tool, const char *args_json)
 static void ann_reset(void);
 static void ann_toggle(void);
 static void bm_reload(void);
+static void llm_proc_stop(void);
+static void llm_proc_reset(void);
 static void bookmark_current(void);
 static void scan_current(const char *title, const char *tool, const char *fmt);
 
@@ -938,6 +954,8 @@ static void sui_fill_buffers(SettingsUi *u)
     snprintf(u->maxtok, sizeof u->maxtok, "%d", u->d.llm.max_tokens);
     snprintf(u->temp, sizeof u->temp, "%.2f", u->d.llm.temperature);
     snprintf(u->steps, sizeof u->steps, "%d", u->d.agent_max_steps);
+    snprintf(u->gpu, sizeof u->gpu, "%d", u->d.llama_gpu_layers);
+    snprintf(u->par, sizeof u->par, "%d", u->d.llama_parallel);
 }
 
 static void sui_open(void)
@@ -967,6 +985,12 @@ static int sui_collect(SettingsUi *u, char *err, size_t n)
         return -1;
     }
     u->d.llm.temperature = temp;
+    u->d.llama_gpu_layers = atoi(u->gpu);
+    u->d.llama_parallel = atoi(u->par);
+    if (u->d.llama_gpu_layers < 0 || u->d.llama_gpu_layers > 999 || u->d.llama_parallel < 1 || u->d.llama_parallel > 16) {
+        snprintf(err, n, "GPU layers must be 0-999 and parallel requests 1-16.");
+        return -1;
+    }
     u->d.agent_max_steps = atoi(u->steps);
     if (u->d.agent_max_steps < 1 || u->d.agent_max_steps > 50) {
         snprintf(err, n, "Agent max steps must be between 1 and 50.");
@@ -1012,6 +1036,12 @@ static void apply_runtime_settings(const Settings *old)
         g.bp_attempted = 0;
         g.start_ms = nb_now_ms() - 1500u; /* start straight away if nothing is listening */
     }
+    if (old->llm.provider != s->llm.provider || old->llm.port != s->llm.port || old->llm.num_ctx != s->llm.num_ctx ||
+        strcmp(old->llm.model, s->llm.model) != 0 || strcmp(old->llama_server, s->llama_server) != 0 ||
+        strcmp(old->model_path, s->model_path) != 0 || old->llama_gpu_layers != s->llama_gpu_layers ||
+        old->llama_parallel != s->llama_parallel || strcmp(old->llama_extra, s->llama_extra) != 0 ||
+        old->builtin_autostart != s->builtin_autostart)
+        llm_proc_reset(); /* the built-in model server must be relaunched with the new settings */
     *llm_config(g.llm) = s->llm;
     if (g.agent) {
         agent_set_options(g.agent, s->agent_auto_approve, s->agent_max_steps);
@@ -1098,6 +1128,24 @@ static void run_extra_action(Action a, int *dialog)
     case ACT_ANNOTATE: ann_toggle(); break;
     case ACT_BOOKMARK: bookmark_current(); break;
     case ACT_BOOKMARK_TAB: g.ws.tab = TAB_BOOKMARKS; break;
+    case ACT_LLM_RESTART:
+        if (g.settings.llm.provider == LLM_PROVIDER_BUILTIN) {
+            llm_proc_reset();
+            set_status("Restarting the built-in model server...");
+        } else {
+            set_status("The model server is not managed by Jix (Settings > Connections > Provider: Built-in model).");
+        }
+        break;
+    case ACT_SETTINGS_APPLY_LLM:
+        sui_apply(0);
+        llm_proc_reset();
+        break;
+    case ACT_LLM_LOG: {
+        char cmd[MAX_PATH * 2];
+        snprintf(cmd, sizeof cmd, "notepad.exe \"%s\\llm.log\"", g.data_dir);
+        if (launch_command(cmd) < 0) set_status("Could not open %s\\llm.log", g.data_dir);
+        break;
+    }
     case ACT_SAVE_REPORT:
         *dialog = 1;
         if (g.report_text) save_text("report", "jix-report.md", g.report_text);
@@ -1181,6 +1229,14 @@ static void bridge_autostart_try(void)
         bridge_start_failed("The bridge command line is too long; use shorter paths in Settings.");
         return;
     }
+    if (st->java_home[0]) { /* the JDK that setup downloaded: Ghidra and PyGhidra find Java through JAVA_HOME and PATH */
+        static char path[32768];
+        DWORD got = GetEnvironmentVariableA("PATH", path + 0, 16000);
+        char joined[32768];
+        SetEnvironmentVariableA("JAVA_HOME", st->java_home);
+        snprintf(joined, sizeof joined, "%s\\bin;%s", st->java_home, got ? path : "");
+        SetEnvironmentVariableA("PATH", joined);
+    }
     if (bp_start(&g.bp, cmd, root, log, "GHIDRA_INSTALL_DIR", ghidra, err, sizeof err) < 0) {
         char msg[400];
         snprintf(msg, sizeof msg, "Could not start the Ghidra bridge (%s): %s", python, err);
@@ -1226,6 +1282,133 @@ static int bridge_supervise(void)
     return 1;
 }
 
+/* ---- the built-in model server (llama.cpp's llama-server), started with the app and stopped with it ---- */
+
+static const char *lp_state_word(void)
+{
+    switch (g.lp_state) {
+    case LP_CHECK:
+    case LP_STARTING: return "starting";
+    case LP_READY: return "ready";
+    case LP_FAILED: return "failed";
+    case LP_MISSING: return "not installed";
+    default: return "";
+    }
+}
+
+static void lp_resolve(char *server, size_t sn, char *model, size_t mn)
+{
+    char runtime[520];
+    if (!lp_find_runtime(g.exe_dir, g.data_dir, runtime, sizeof runtime)) runtime[0] = '\0';
+    if (!lp_find_server(g.settings.llama_server, runtime, server, sn)) server[0] = '\0';
+    if (!lp_find_model(g.settings.model_path, runtime, model, mn)) model[0] = '\0';
+}
+
+static void llm_proc_start(void)
+{
+    char server[520], model[520], cmd[2300], log[MAX_PATH + 32], err[300], wd[520], *slash;
+    const Settings *st = &g.settings;
+    g.lp_reported = 0;
+    g.lp_msg[0] = '\0';
+    lp_resolve(server, sizeof server, model, sizeof model);
+    if (!server[0] || !model[0]) {
+        g.lp_state = LP_MISSING;
+        snprintf(g.lp_msg, sizeof g.lp_msg, "The built-in model is not installed (%s not found). Run Setup Jix.bat, or set the paths in File > Settings > Built-in model.",
+                 !server[0] ? "llama-server" : "the model file");
+        chat_printf("! %s\n\n", g.lp_msg);
+        set_status("%s", g.lp_msg);
+        return;
+    }
+    if (lp_build_command(server, model, st->llm.port, st->llama_gpu_layers, st->llm.num_ctx, st->llama_parallel, st->llm.model, st->llama_extra, cmd, sizeof cmd) < 0) {
+        g.lp_state = LP_FAILED;
+        snprintf(g.lp_msg, sizeof g.lp_msg, "The model server command line is too long; use shorter paths in Settings.");
+        set_status("%s", g.lp_msg);
+        return;
+    }
+    snprintf(wd, sizeof wd, "%s", server);
+    slash = strrchr(wd, '\\');
+    if (slash) *slash = '\0';
+    else wd[0] = '\0';
+    snprintf(log, sizeof log, "%s\\llm.log", g.data_dir);
+    if (bp_start(&g.lp, cmd, wd, log, NULL, NULL, err, sizeof err) < 0) {
+        g.lp_state = LP_FAILED;
+        snprintf(g.lp_msg, sizeof g.lp_msg, "Could not start the model server (%s): %s", server, err);
+        chat_printf("! %s\n\n", g.lp_msg);
+        set_status("%s", g.lp_msg);
+        return;
+    }
+    g.lp.what = "The built-in model server";
+    g.lp.diagnose = lp_diagnose;
+    g.lp_state = LP_STARTING;
+    g.lp_started_ms = nb_now_ms();
+    g.lp_probe_at = g.lp_started_ms + 1500u;
+    chat_printf("(starting the built-in model: %s)\n\n", strrchr(model, '\\') ? strrchr(model, '\\') + 1 : model);
+    set_status("Loading the model (the first start can take a minute)...");
+}
+
+static void llm_proc_stop(void)
+{
+    bp_stop(&g.lp);
+    g.lp.state = BP_IDLE;
+    probe_cancel(&g.probe_builtin);
+    g.lp_state = LP_OFF;
+}
+
+/* Stops the server and lets the supervisor start it again (new settings, or File > Restart Model Server). */
+static void llm_proc_reset(void)
+{
+    llm_proc_stop();
+    g.lp_attempted = 0;
+    g.lp_msg[0] = '\0';
+}
+
+/* Called every frame. Returns 1 when something on screen changed. */
+static int llm_proc_supervise(void)
+{
+    uint64_t now = nb_now_ms();
+    int changed = 0;
+    if (g.settings.llm.provider != LLM_PROVIDER_BUILTIN) {
+        if (g.lp_state != LP_OFF) llm_proc_stop();
+        return 0;
+    }
+    if (g.lp.state == BP_RUNNING) bp_poll(&g.lp);
+    if (g.lp.state == BP_EXITED && !g.lp_reported) {
+        g.lp_reported = 1;
+        g.lp_state = LP_FAILED;
+        snprintf(g.lp_msg, sizeof g.lp_msg, "%s", g.lp.err);
+        chat_printf("! %s\n(log: %s\\llm.log; File > Show Model Server Log, File > Restart Model Server to try again)\n\n", g.lp.err, g.data_dir);
+        set_status("%s", g.lp.err);
+        changed = 1;
+    }
+    if (probe_poll(&g.probe_builtin)) {
+        if (g.lp_state == LP_CHECK) {
+            if (g.probe_builtin.ok) { /* something is already answering on that port: use it, do not start another */
+                g.lp_state = LP_READY;
+                set_status("Model server already running on port %d.", g.settings.llm.port);
+            } else {
+                llm_proc_start();
+            }
+            changed = 1;
+        } else if (g.lp_state == LP_STARTING && g.probe_builtin.ok) {
+            g.lp_state = LP_READY;
+            chat_printf("(the model is ready, loaded in %.0f s)\n\n", (double)(now - g.lp_started_ms) / 1000.0);
+            set_status("Model ready.");
+            changed = 1;
+        }
+    }
+    if (g.lp_state == LP_STARTING && g.probe_builtin.state != PROBE_RUNNING && now >= g.lp_probe_at) {
+        g.lp_probe_at = now + 1500u;
+        probe_start_models(&g.probe_builtin, &g.settings.llm);
+    }
+    if (g.lp_state == LP_OFF && g.settings.builtin_autostart && !g.lp_attempted && now - g.start_ms > 600u) {
+        g.lp_attempted = 1;
+        g.lp_state = LP_CHECK;
+        probe_start_models(&g.probe_builtin, &g.settings.llm);
+        changed = 1;
+    }
+    return changed;
+}
+
 /* Reopens the program that was open last time, once its folder is the workspace again. */
 static void maybe_reopen_last(void)
 {
@@ -1241,7 +1424,13 @@ static void sui_detect(SettingsUi *u)
     u->bridge_ok = bp_find_bridge_root(g.exe_dir, u->d.bridge_dir, u->bridge_found, sizeof u->bridge_found);
     if (!u->bridge_ok) u->bridge_found[0] = '\0';
     bp_find_python(u->d.python_cmd, u->bridge_found, u->python_found, sizeof u->python_found);
-    snprintf(u->detect_key, sizeof u->detect_key, "%s|%s|%s", u->d.ghidra_dir, u->d.python_cmd, u->d.bridge_dir);
+    {
+        char runtime[520];
+        if (!lp_find_runtime(g.exe_dir, g.data_dir, runtime, sizeof runtime)) runtime[0] = '\0';
+        if (!lp_find_server(u->d.llama_server, runtime, u->server_found, sizeof u->server_found)) u->server_found[0] = '\0';
+        if (!lp_find_model(u->d.model_path, runtime, u->model_found, sizeof u->model_found)) u->model_found[0] = '\0';
+    }
+    snprintf(u->detect_key, sizeof u->detect_key, "%s|%s|%s|%s|%s", u->d.ghidra_dir, u->d.python_cmd, u->d.bridge_dir, u->d.llama_server, u->d.model_path);
 }
 
 static const char *jstr_of(const cJSON *o, const char *key)
@@ -2740,7 +2929,7 @@ static void sui_tab_connections(struct nk_context *ctx, int row_h)
     sui_row(ctx, row_h, "Port", u->bridge_port, sizeof u->bridge_port, nk_filter_decimal);
     {
         char key[800];
-        snprintf(key, sizeof key, "%s|%s|%s", u->d.ghidra_dir, u->d.python_cmd, u->d.bridge_dir);
+        snprintf(key, sizeof key, "%s|%s|%s|%s|%s", u->d.ghidra_dir, u->d.python_cmd, u->d.bridge_dir, u->d.llama_server, u->d.model_path);
         if (strcmp(key, u->detect_key) != 0) sui_detect(u);
     }
     nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
@@ -2798,7 +2987,8 @@ static void sui_tab_connections(struct nk_context *ctx, int row_h)
         sui_collect_numbers(u);
         probe_start_models(&g.probe_model, &u->d.llm);
     }
-    nk_label(ctx, llm_provider_is_openai(u->d.llm.provider) ? "LM Studio: start its local server first" : "ollama serve", NK_TEXT_LEFT);
+    nk_label(ctx, u->d.llm.provider == LLM_PROVIDER_BUILTIN ? "Started by Jix (settings below)"
+                  : llm_provider_is_openai(u->d.llm.provider) ? "LM Studio: start its local server first" : "ollama serve", NK_TEXT_LEFT);
     sui_probe_line(ctx, row_h, &g.probe_model, "Not tested.");
     if (g.probe_model.state == PROBE_DONE && g.probe_model.ok && g.probe_model.nmodels > 0) {
         int i, rows = g.probe_model.nmodels < 6 ? g.probe_model.nmodels : 6;
@@ -2818,7 +3008,7 @@ static void sui_tab_connections(struct nk_context *ctx, int row_h)
     sui_row(ctx, row_h, "Context", u->ctx, sizeof u->ctx, nk_filter_decimal);
     sui_row(ctx, row_h, "Temperature", u->temp, sizeof u->temp, nk_filter_float);
     sui_row(ctx, row_h, "Max reply", u->maxtok, sizeof u->maxtok, nk_filter_decimal); /* tokens; 0 = no limit */
-    if (!llm_provider_is_openai(u->d.llm.provider)) {
+    if (!llm_provider_is_openai(u->d.llm.provider) || u->d.llm.provider == LLM_PROVIDER_BUILTIN) {
         int idx = u->d.llm.think + 1;
         nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 2, 2, ratio);
         nk_label(ctx, "Thinking", NK_TEXT_LEFT);
@@ -2828,6 +3018,27 @@ static void sui_tab_connections(struct nk_context *ctx, int row_h)
                 if (nk_combo_item_label(ctx, think_name[p], NK_TEXT_LEFT)) u->d.llm.think = p - 1;
             nk_combo_end(ctx);
         }
+    }
+    if (u->d.llm.provider == LLM_PROVIDER_BUILTIN) {
+        sui_heading(ctx, row_h, "Built-in model (llama.cpp, started by Jix)");
+        nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
+        nk_checkbox_label(ctx, "Start the model with Jix and stop it when Jix closes", &u->d.builtin_autostart);
+        sui_row(ctx, row_h, "Server", u->d.llama_server, sizeof u->d.llama_server, nk_filter_default);
+        sui_status(ctx, row_h, u->server_found[0] != '\0', u->server_found[0] ? u->server_found : "llama-server not found: run Setup Jix.bat, or set its path");
+        sui_row(ctx, row_h, "Model file", u->d.model_path, sizeof u->d.model_path, nk_filter_default);
+        sui_status(ctx, row_h, u->model_found[0] != '\0', u->model_found[0] ? u->model_found : "no .gguf model found: run Setup Jix.bat, or set its path");
+        sui_row(ctx, row_h, "GPU layers", u->gpu, sizeof u->gpu, nk_filter_decimal); /* 99 = all on the GPU, 0 = CPU only */
+        sui_row(ctx, row_h, "Parallel requests", u->par, sizeof u->par, nk_filter_decimal);
+        sui_row(ctx, row_h, "Extra arguments", u->d.llama_extra, sizeof u->d.llama_extra, nk_filter_default);
+        {
+            char status[560];
+            snprintf(status, sizeof status, "Status: %s%s%s", lp_state_word()[0] ? lp_state_word() : "stopped", g.lp_msg[0] ? " - " : "", g.lp_msg);
+            nk_layout_row_dynamic(ctx, (float)row_h, 1);
+            nk_label_colored(ctx, status, NK_TEXT_LEFT, g.lp_state == LP_READY ? nk_rgb(130, 205, 130) : g.lp_state == LP_STARTING || g.lp_state == LP_CHECK ? nk_rgb(240, 190, 80) : nk_rgb(255, 110, 110));
+        }
+        nk_layout_row_dynamic(ctx, (float)row_h + 4, 2);
+        if (nk_button_label(ctx, "Apply and restart the model server")) g.ws.action = ACT_SETTINGS_APPLY_LLM;
+        if (nk_button_label(ctx, "Show the model server log")) g.ws.action = ACT_LLM_LOG;
     }
     sui_heading(ctx, row_h, "AI agent");
     nk_layout_row_dynamic(ctx, (float)row_h + 4, 1);
@@ -3369,7 +3580,7 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     nk_layout_row_begin(ctx, NK_STATIC, rh, 6);
 
     nk_layout_row_push(ctx, menu_w(ctx, "File"));
-    if (nk_menu_begin_label(ctx, "File", NK_TEXT_LEFT, nk_vec2(420, (13.0f + (g.ws.recent.n ? g.ws.recent.n + 1 : 0)) * (rh + 6) + 40))) {
+    if (nk_menu_begin_label(ctx, "File", NK_TEXT_LEFT, nk_vec2(420, (15.0f + (g.ws.recent.n ? g.ws.recent.n + 1 : 0)) * (rh + 6) + 40))) {
         nk_layout_row_dynamic(ctx, rh, 1);
         menu_item(ctx, "Open Folder...    Ctrl+O", connected, ACT_OPEN_FOLDER);
         menu_item(ctx, "Open File...", connected, ACT_OPEN_FILE);
@@ -3381,6 +3592,8 @@ static void menu_bar(struct nk_context *ctx, int row_h)
         menu_item(ctx, "Settings...    Ctrl+,", 1, ACT_SETTINGS);
         menu_item(ctx, "Restart Ghidra Bridge", 1, ACT_RESTART_BRIDGE);
         menu_item(ctx, "Show Bridge Log", 1, ACT_BRIDGE_LOG);
+        menu_item(ctx, "Restart Model Server", g.settings.llm.provider == LLM_PROVIDER_BUILTIN, ACT_LLM_RESTART);
+        menu_item(ctx, "Show Model Server Log", g.settings.llm.provider == LLM_PROVIDER_BUILTIN, ACT_LLM_LOG);
         if (g.ws.recent.n) {
             nk_label(ctx, "Recent folders", NK_TEXT_LEFT);
             for (i = 0; i < g.ws.recent.n; i++) {
@@ -3506,6 +3719,8 @@ static ThemeState theme_state(void)
     s.animate = g.settings.animations;
     s.provider = llm_provider_name(g.settings.llm.provider);
     s.model = g.model;
+    s.model_state = g.settings.llm.provider != LLM_PROVIDER_BUILTIN ? 0
+                    : g.lp_state == LP_READY ? 2 : (g.lp_state == LP_FAILED || g.lp_state == LP_MISSING) ? 3 : g.lp_state != LP_OFF ? 1 : 0;
     return s;
 }
 
@@ -3544,7 +3759,8 @@ static void draw_ui(struct nk_context *ctx, int w, int h, int row_h)
                  llm_provider_name(g.settings.llm.provider), g.model, g.status);
         nk_layout_row_dynamic(ctx, (float)row_h + 4.0f, 1);
         if (nk_widget(&bounds, ctx)) {
-            snprintf(status, sizeof status, "%s: %s | %s", llm_provider_name(g.settings.llm.provider), g.model, g.status);
+            snprintf(status, sizeof status, "%s%s%s%s: %s | %s", llm_provider_name(g.settings.llm.provider), lp_state_word()[0] ? " (" : "", lp_state_word(),
+                     lp_state_word()[0] ? ")" : "", g.model, g.status);
             theme_statusbar(ctx, bounds, now, &ts, status);
         }
         if (ts.animate) theme_fade_in(ctx, nk_rect(0, 0, (float)w, (float)h), now);
@@ -3815,6 +4031,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         bridge_keepalive(&g.bridge, 60000u); /* the bridge drops a connection that is silent for 5 minutes */
         ws_tick();
         ann_tick();
+        if (llm_proc_supervise()) redraw = 2;
         if (bridge_supervise()) redraw = 2;
         if (g.ag_answer) {
             ag_process_answer();
@@ -3848,6 +4065,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
 
     agent_destroy(g.agent);
     bp_stop(&g.bp); /* a bridge started by Jix goes away with it */
+    bp_stop(&g.lp); /* and so does the model server */
     bridge_shutdown(&g.bridge);
     llm_destroy(g.rllm);
     llm_destroy(g.llm);

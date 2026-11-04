@@ -323,6 +323,17 @@ def build_messages(node: FnNode, ctx: dict, effective: Callable[[int], str], sum
     return [{"role": "system", "content": system}, {"role": "user", "content": user}]
 
 
+ANSWER_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "name": {"type": "string", "description": "snake_case function name, or an empty string if you cannot tell"},
+        "confidence": {"type": "number", "description": "0.0 to 1.0"},
+        "summary": {"type": "string", "description": "one sentence, at most 200 characters"},
+    },
+    "required": ["name", "confidence", "summary"],
+}
+
+
 @dataclass
 class Answer:
     name: str | None
@@ -344,6 +355,8 @@ def parse_answer(text: str, code: str = "", want_variables: bool = False) -> Ans
         conf = float(obj.get("confidence", 0.5))
     except (TypeError, ValueError):
         conf = 0.5
+    if 1.0 < conf <= 100.0:  # small models often answer on a 0-100 scale ("confidence": 90)
+        conf /= 100.0
     conf = min(1.0, max(0.0, conf))
     summary = _flat(obj.get("summary"), SUMMARY_MAX)
     variables: list[dict] = []
@@ -581,7 +594,7 @@ class Annotator:
         """Ask the model; one repair round when the answer is unusable. None = gave up (prop explains)."""
         for attempt in range(2):
             try:
-                reply = self.llm.chat(messages, json_mode=True, max_tokens=self.cfg.max_tokens)
+                reply = self.llm.chat(messages, json_mode=True, max_tokens=self.cfg.max_tokens, schema=self._schema())
             except LlmError as e:
                 prop.status, prop.reason = "failed", f"model: {e}"
                 return None
@@ -594,6 +607,12 @@ class Annotator:
                 continue
             return ans
         return None  # pragma: no cover
+
+    def _schema(self) -> dict:
+        if not self.cfg.variables:
+            return ANSWER_SCHEMA
+        return {**ANSWER_SCHEMA, "properties": {**ANSWER_SCHEMA["properties"], "variables": {"type": "array", "items": {
+            "type": "object", "properties": {"old": {"type": "string"}, "new": {"type": "string"}}, "required": ["old", "new"]}}}}
 
     def _unique(self, name: str) -> str:
         base, k = name, 2

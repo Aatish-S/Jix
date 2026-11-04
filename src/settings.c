@@ -106,6 +106,9 @@ void settings_defaults(Settings *s)
     s->agent_max_steps = 25;
     s->agent_compact = 1;
     s->agent_auto_safe = 1;
+    s->builtin_autostart = 1;
+    s->llama_gpu_layers = 99;
+    s->llama_parallel = 1;
 }
 
 static void get_str(const cJSON *o, const char *key, char *dst, size_t n)
@@ -153,6 +156,16 @@ int settings_load(Settings *s, const char *file)
     get_str(bridge, "ghidra_dir", s->ghidra_dir, sizeof s->ghidra_dir);
     get_str(bridge, "python", s->python_cmd, sizeof s->python_cmd);
     get_str(bridge, "bridge_dir", s->bridge_dir, sizeof s->bridge_dir);
+    get_str(bridge, "java_home", s->java_home, sizeof s->java_home);
+    {
+        const cJSON *bi = cJSON_GetObjectItemCaseSensitive(root, "builtin");
+        get_int(bi, "autostart", &s->builtin_autostart, 0, 1);
+        get_str(bi, "server", s->llama_server, sizeof s->llama_server);
+        get_str(bi, "model", s->model_path, sizeof s->model_path);
+        get_int(bi, "gpu_layers", &s->llama_gpu_layers, 0, 999);
+        get_int(bi, "parallel", &s->llama_parallel, 1, 16);
+        get_str(bi, "extra", s->llama_extra, sizeof s->llama_extra);
+    }
     {
         const cJSON *session = cJSON_GetObjectItemCaseSensitive(root, "session");
         get_str(session, "last_root", s->last_root, sizeof s->last_root);
@@ -233,6 +246,16 @@ int settings_save(const Settings *s, const char *file)
     cJSON_AddStringToObject(bridge, "ghidra_dir", s->ghidra_dir);
     cJSON_AddStringToObject(bridge, "python", s->python_cmd);
     cJSON_AddStringToObject(bridge, "bridge_dir", s->bridge_dir);
+    cJSON_AddStringToObject(bridge, "java_home", s->java_home);
+    {
+        cJSON *bi = cJSON_AddObjectToObject(root, "builtin");
+        cJSON_AddNumberToObject(bi, "autostart", s->builtin_autostart);
+        cJSON_AddStringToObject(bi, "server", s->llama_server);
+        cJSON_AddStringToObject(bi, "model", s->model_path);
+        cJSON_AddNumberToObject(bi, "gpu_layers", s->llama_gpu_layers);
+        cJSON_AddNumberToObject(bi, "parallel", s->llama_parallel);
+        cJSON_AddStringToObject(bi, "extra", s->llama_extra);
+    }
     cJSON_AddStringToObject(cJSON_AddObjectToObject(root, "session"), "last_root", s->last_root);
     cJSON_AddStringToObject(cJSON_GetObjectItemCaseSensitive(root, "session"), "last_program", s->last_program);
     cJSON_AddNumberToObject(llm, "provider", s->llm.provider);
@@ -307,6 +330,8 @@ int settings_validate(const Settings *s, char *err, size_t n)
     if (s->llm.port < 1 || s->llm.port > 65535) return bad(err, n, "%s", "Model server port must be 1-65535.");
     if (s->llm.path[0] != '/') return bad(err, n, "%s", "Request path must start with '/'.");
     if (strpbrk(s->llm.path, " \r\n")) return bad(err, n, "%s", "Request path must not contain spaces or line breaks.");
+    if (strpbrk(s->llama_server, "\r\n\"") || strpbrk(s->model_path, "\r\n\"") || strpbrk(s->llama_extra, "\r\n") || strpbrk(s->java_home, "\r\n\""))
+        return bad(err, n, "%s", "Built-in model paths and arguments must not contain quotes or line breaks.");
     if (strpbrk(s->llm.api_key, "\r\n")) return bad(err, n, "%s", "API key must not contain line breaks.");
     if (!s->llm.model[0]) return bad(err, n, "%s", "Model name is empty.");
     if (strpbrk(s->reasoner_model, "\r\n")) return bad(err, n, "%s", "Reasoner model name must not contain line breaks.");

@@ -360,8 +360,8 @@ void bp_poll(BridgeProc *p)
         p->job = NULL;
     }
     bp_log_tail(p->log_path, tail, sizeof tail);
-    hint = bp_diagnose(tail);
-    snprintf(p->err, sizeof p->err, "The Ghidra bridge exited (code %lu). %s%s%s", code, hint, hint[0] ? " " : "",
+    hint = p->diagnose ? p->diagnose(tail) : bp_diagnose(tail);
+    snprintf(p->err, sizeof p->err, "%s exited (code %lu). %s%s%s", p->what ? p->what : "The Ghidra bridge", code, hint, hint[0] ? " " : "",
              tail[0] ? tail : "");
 }
 

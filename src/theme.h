@@ -32,6 +32,7 @@ typedef struct {
     int animate;          /* View > Animations */
     const char *provider; /* "LM Studio" ... */
     const char *model;
+    int model_state;      /* built-in model: 0 not managed by Jix, 1 starting, 2 ready, 3 failed or missing */
 } ThemeState;
 
 static struct nk_color th_c(AnimRgb c) { return nk_rgb(c.r, c.g, c.b); }
@@ -170,7 +171,8 @@ static void theme_banner(struct nk_context *ctx, struct nk_rect b, unsigned long
     right -= w + 8.0f;
     snprintf(label, sizeof label, "%s%s%s", s->provider ? s->provider : "", s->model && s->model[0] ? " / " : "", s->model ? s->model : "");
     if (label[0]) {
-        w = th_chip(cv, f, right, cy, chip_h, s->busy ? TH_CYAN : TH_VIOLET, s->animate && s->busy ? anim_pulse(now, 700) : 0.0f, label);
+        AnimRgb model_dot = s->busy ? TH_CYAN : s->model_state == 1 ? TH_AMBER : s->model_state == 2 ? TH_GREEN : s->model_state == 3 ? TH_RED : TH_VIOLET;
+        w = th_chip(cv, f, right, cy, chip_h, model_dot, s->animate && (s->busy || s->model_state == 1) ? anim_pulse(now, s->busy ? 700 : 900) : 0.0f, label);
         right -= w + 8.0f;
     }
     if (s->busy) th_chip(cv, f, right, cy, chip_h, TH_PINK, s->animate ? anim_pulse(now, 520) : 0.4f, "AI working");

@@ -18,6 +18,8 @@ typedef struct {
     void *process; /* HANDLE */
     void *job;     /* HANDLE */
     uint64_t started_ms;
+    const char *what;                        /* set after bp_start to rename the process in messages; NULL = "The Ghidra bridge" */
+    const char *(*diagnose)(const char *);   /* likewise, for the fix-it hint; NULL = bp_diagnose */
 } BridgeProc;
 
 /* ---- discovery (portable) ---- */

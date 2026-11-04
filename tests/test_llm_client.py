@@ -36,6 +36,13 @@ class ChatTest(unittest.TestCase):
         self.assertEqual((b["format"], b["think"], b["options"]["num_ctx"], b["options"]["num_predict"]), ("json", False, 8192, 50))
         self.assertEqual(r.text, "ok")
 
+    def test_openai_dialect_can_switch_thinking_off_for_llama_server(self):
+        with FakeLlm(lambda m, b: "ok") as srv:
+            client(srv, think=False).chat([])
+            client(srv).chat([])
+        self.assertEqual(srv.requests[0]["body"]["chat_template_kwargs"], {"enable_thinking": False})
+        self.assertNotIn("chat_template_kwargs", srv.requests[1]["body"])  # untouched unless asked
+
     def test_thinking_is_separated_from_the_answer(self):
         with FakeLlm(lambda m, b: "<think>hmm</think>\nanswer") as srv:
             r = client(srv).chat([])
@@ -82,6 +89,55 @@ class ChatTest(unittest.TestCase):
         for d in ("openai", "ollama"):
             with FakeLlm(lambda m, b: "", dialect=d, models=("a", "b")) as srv:
                 self.assertEqual(client(srv).models(), ["a", "b"])
+
+
+SCHEMA = {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}
+
+
+class StructuredOutputTest(unittest.TestCase):
+    def test_servers_that_take_json_object_plus_schema(self):
+        with FakeLlm(lambda m, b: '{"name": "x"}') as srv:
+            c = client(srv)
+            self.assertEqual(c.chat([], schema=SCHEMA).text, '{"name": "x"}')
+            c.chat([], schema=SCHEMA)
+        rf = srv.requests[0]["body"]["response_format"]
+        self.assertEqual(rf, {"type": "json_object", "schema": SCHEMA})
+        self.assertEqual(len(srv.requests), 2)  # nothing was retried
+
+    def test_falls_back_to_the_openai_form_and_remembers_it(self):
+        def respond(messages, body):
+            rf = body.get("response_format", {})
+            if rf.get("type") == "json_object" and "schema" in rf:
+                return {"status": 400, "body": {"error": "response_format.type must be json_schema"}}
+            return '{"name": "ok"}'
+        with FakeLlm(respond) as srv:
+            c = client(srv)
+            self.assertEqual(c.chat([], schema=SCHEMA).text, '{"name": "ok"}')
+            self.assertEqual(len(srv.requests), 2)
+            c.chat([], schema=SCHEMA)
+        self.assertEqual(len(srv.requests), 3)  # the second call went straight to the form that works
+        self.assertEqual(srv.requests[1]["body"]["response_format"]["type"], "json_schema")
+        self.assertEqual(srv.requests[1]["body"]["response_format"]["json_schema"]["schema"], SCHEMA)
+
+    def test_falls_back_to_plain_json_mode_and_gives_up_cleanly(self):
+        with FakeLlm(lambda m, b: '{"name": "p"}' if b.get("response_format") == {"type": "json_object"} else {"status": 500, "body": {"error": "no"}}) as srv:
+            self.assertEqual(client(srv).chat([], schema=SCHEMA).text, '{"name": "p"}')
+        with FakeLlm(lambda m, b: {"status": 400, "body": {"error": "no"}}) as srv:
+            with self.assertRaises(L.LlmError):
+                client(srv).chat([], schema=SCHEMA)
+            self.assertEqual(len(srv.requests), 3)  # every form was tried once
+
+    def test_a_server_that_is_down_is_not_retried_with_other_forms(self):
+        c = L.LlmClient(L.LlmConfig(model="m", port=1, retries=0))
+        with self.assertRaises(L.LlmError) as e:
+            c.chat([], schema=SCHEMA)
+        self.assertIn("cannot reach", str(e.exception))
+
+    def test_ollama_uses_its_own_format_field(self):
+        with FakeLlm(lambda m, b: "{}", dialect="ollama") as srv:
+            client(srv).chat([], schema=SCHEMA)
+        self.assertEqual(srv.requests[0]["body"]["format"], "json")
+        self.assertEqual(len(srv.requests), 1)
 
 
 class ExtractJsonTest(unittest.TestCase):

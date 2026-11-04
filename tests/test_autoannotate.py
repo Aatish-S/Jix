@@ -26,7 +26,7 @@ class ScriptedLlm:
         self.prompts = []
         self.requests = self.prompt_tokens = self.completion_tokens = 0
 
-    def chat(self, messages, json_mode=False, max_tokens=None, temperature=None):
+    def chat(self, messages, json_mode=False, max_tokens=None, temperature=None, schema=None):
         self.prompts.append(messages)
         self.requests += 1
         user = messages[1]["content"] if len(messages) > 1 else ""
@@ -161,6 +161,24 @@ class RunTest(unittest.TestCase):
         self.assertEqual(prog.f[0x2000]["name"], "read_header_block")
         retry = [p for p in llm.prompts if len(p) > 2][0]
         self.assertIn("not an acceptable name", retry[-1]["content"])
+
+    def test_confidence_on_a_0_to_100_scale_is_understood(self):
+        a = A.parse_answer('{"name": "read_config", "confidence": 90, "summary": "x"}')
+        self.assertAlmostEqual(a.confidence, 0.9)
+        self.assertAlmostEqual(A.parse_answer('{"name": "read_config", "confidence": 0.9, "summary": "x"}').confidence, 0.9)
+        self.assertEqual(A.parse_answer('{"name": "read_config", "confidence": 500, "summary": "x"}').confidence, 1.0)
+        self.assertEqual(A.parse_answer('{"name": "read_config", "confidence": -3, "summary": "x"}').confidence, 0.0)
+
+    def test_the_answer_is_asked_for_in_a_fixed_shape(self):
+        seen = []
+        llm = ScriptedLlm(SCRIPT)
+        orig = llm.chat
+        llm.chat = lambda m, **kw: (seen.append(kw.get("schema")), orig(m, **kw))[1]
+        A.Annotator(program(), llm, A.AnnotateConfig(max_functions=1)).run()
+        self.assertEqual(set(seen[0]["required"]), {"name", "confidence", "summary"})
+        seen.clear()
+        A.Annotator(program(), llm, A.AnnotateConfig(max_functions=1, variables=True)).run()
+        self.assertIn("variables", seen[0]["properties"])
 
     def test_garbage_is_not_applied(self):
         script = dict(SCRIPT)

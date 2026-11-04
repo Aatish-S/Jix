@@ -12,6 +12,7 @@
 #include "find.h"
 #include "highlight.h"
 #include "jsonrpc.h"
+#include "llm_proc.h"
 #include "mcp.h"
 #include "textview.h"
 #include "probe.h"
@@ -1149,6 +1150,67 @@ static void test_settings_api_key(void)
     remove(path);
 }
 
+static void touch(const char *path)
+{
+    FILE *f = fopen(path, "wb");
+    if (f) {
+        fputs("x", f);
+        fclose(f);
+    }
+}
+
+static void test_llm_proc(void)
+{
+    char out[1100], cmd[1500];
+    const char *root = "lp_test_dir";
+    char p[400];
+
+    /* the command line: loopback only, context is per request, paths quoted */
+    CHECK(lp_build_command("C:\\Program Files\\llama\\llama-server.exe", "D:\\m\\Qwen3 8B.gguf", 8088, 99, 12288, 1, "qwen3-8b", "", cmd, sizeof cmd) == 0);
+    CHECK(strstr(cmd, "\"C:\\Program Files\\llama\\llama-server.exe\" -m \"D:\\m\\Qwen3 8B.gguf\"") == cmd);
+    CHECK(strstr(cmd, "--host 127.0.0.1") && strstr(cmd, "--port 8088") && strstr(cmd, "-c 12288 ") && strstr(cmd, "-ngl 99") && strstr(cmd, "-np 1") &&
+          strstr(cmd, "--jinja") && strstr(cmd, "-a \"qwen3-8b\""));
+    CHECK(strstr(cmd, "0.0.0.0") == NULL);
+    CHECK(lp_build_command("s", "m", 8088, 0, 8192, 4, NULL, "--flash-attn on", cmd, sizeof cmd) == 0);
+    CHECK(strstr(cmd, "-c 32768 ") && strstr(cmd, "-np 4") && strstr(cmd, "-ngl 0") && strstr(cmd, "-a ") == NULL && !strcmp(cmd + strlen(cmd) - 16, " --flash-attn on"));
+    CHECK(lp_build_command("s", "m", 8088, -5, 10, 0, "bad\"alias", "", cmd, sizeof cmd) == 0); /* sane limits; an alias with a quote is dropped */
+    CHECK(strstr(cmd, "-c 1024 ") && strstr(cmd, "-ngl 0") && strstr(cmd, "-np 1") && strstr(cmd, "-a ") == NULL);
+    CHECK(lp_build_command("a-long-path", "another-long-path", 8088, 99, 4096, 1, "x", "", cmd, 20) == -1);
+
+    /* discovery in a runtime folder laid out like setup's */
+#ifndef _WIN32
+    snprintf(p, sizeof p, "mkdir -p %s/runtime/llama/llama-b1 %s/runtime/models %s/bin && true", root, root, root);
+    CHECK(system(p) == 0);
+    snprintf(p, sizeof p, "%s/runtime/llama/llama-b1/llama-server", root);
+    touch(p);
+    snprintf(p, sizeof p, "%s/runtime/models/Qwen3-8B-Q4_K_M.gguf", root);
+    touch(p);
+    snprintf(p, sizeof p, "%s/runtime/models/readme.txt", root);
+    touch(p);
+    snprintf(p, sizeof p, "%s/bin", root);
+    CHECK(lp_find_runtime(p, "no-such", out, sizeof out) == 1 && strstr(out, "bin/../runtime") != NULL); /* found one folder up from the exe */
+    CHECK(lp_find_runtime("no-such", "no-such", out, sizeof out) == 0);
+    snprintf(p, sizeof p, "%s/runtime", root);
+    CHECK(lp_find_server("", p, out, sizeof out) == 1 && strstr(out, "llama-b1/llama-server") != NULL); /* one folder down: zips unpack into a subfolder */
+    CHECK(lp_find_model("", p, out, sizeof out) == 1 && strstr(out, "Qwen3-8B-Q4_K_M.gguf") != NULL);
+    CHECK(lp_find_model("lp_test_dir/runtime/models/readme.txt", p, out, sizeof out) == 1 && strstr(out, "readme.txt")); /* an explicit file is honoured */
+    CHECK(lp_find_model("no-such.gguf", p, out, sizeof out) == 0 && lp_find_server("no-such", p, out, sizeof out) == 0); /* ...and not replaced silently */
+    CHECK(lp_find_server("", "no-such", out, sizeof out) == 0 && lp_find_model("", NULL, out, sizeof out) == 0);
+    snprintf(p, sizeof p, "rm -rf %s", root);
+    CHECK(system(p) == 0);
+#endif
+
+    /* a failed start explains itself */
+    CHECK(strstr(lp_diagnose("ggml_backend_cuda: cudaMalloc failed: out of memory"), "GPU memory"));
+    CHECK(strstr(lp_diagnose("error: failed to load model 'x.gguf'"), "model file"));
+    CHECK(strstr(lp_diagnose("couldn't bind HTTP server socket, hostname: 127.0.0.1, port: 8088"), "port"));
+    CHECK(strstr(lp_diagnose("error: invalid argument: --flash-attn"), "Extra arguments"));
+    CHECK(strstr(lp_diagnose("ggml_cuda_init: failed to initialize CUDA: no CUDA-capable device"), "GPU or driver"));
+    CHECK(strstr(lp_diagnose("The code execution cannot proceed because cudart64_12.dll was not found"), "run setup again") ||
+          strstr(lp_diagnose("The code execution cannot proceed because cudart64_12.dll was not found"), "Run setup again"));
+    CHECK(!strcmp(lp_diagnose("everything is fine"), "") && !strcmp(lp_diagnose(NULL), ""));
+}
+
 int main(void)
 {
     test_textview();
@@ -1168,6 +1230,7 @@ int main(void)
     test_anim();
     test_annotate_ui();
     test_bookmarks();
+    test_llm_proc();
     printf(failures ? "%d FAILURES\n" : "unit: all passed\n", failures);
     return failures ? 1 : 0;
 }

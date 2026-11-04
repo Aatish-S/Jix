@@ -47,13 +47,17 @@ const char *llm_provider_name(LlmProvider p)
     switch (p) {
     case LLM_PROVIDER_LMSTUDIO: return "LM Studio";
     case LLM_PROVIDER_CUSTOM: return "Custom server";
+    case LLM_PROVIDER_BUILTIN: return "Built-in model";
     default: return "Ollama";
     }
 }
 
 int llm_provider_is_openai(LlmProvider p) { return p != LLM_PROVIDER_OLLAMA; }
 
-int llm_provider_default_port(LlmProvider p) { return p == LLM_PROVIDER_OLLAMA ? 11434 : 1234; }
+int llm_provider_default_port(LlmProvider p)
+{
+    return p == LLM_PROVIDER_OLLAMA ? 11434 : p == LLM_PROVIDER_BUILTIN ? 8088 : 1234;
+}
 
 const char *llm_provider_default_path(LlmProvider p)
 {
@@ -223,6 +227,10 @@ static int start_request(LlmClient *c, cJSON *messages, const McpTool *tool, cJS
     cJSON_AddBoolToObject(req, "stream", 1);
     if (openai) {
         cJSON_AddNumberToObject(req, "temperature", c->cfg.temperature);
+        if (c->cfg.provider == LLM_PROVIDER_BUILTIN && c->cfg.think >= 0) { /* llama-server: Qwen3 and friends switch reasoning in the chat template */
+            cJSON *kw = cJSON_AddObjectToObject(req, "chat_template_kwargs");
+            cJSON_AddBoolToObject(kw, "enable_thinking", c->cfg.think);
+        }
     } else {
         if (c->cfg.think >= 0) cJSON_AddBoolToObject(req, "think", c->cfg.think);
         opts = cJSON_AddObjectToObject(req, "options");

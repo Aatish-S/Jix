@@ -37,10 +37,11 @@ typedef struct {
 typedef enum {
     LLM_PROVIDER_OLLAMA = 0,   /* /api/chat, NDJSON stream */
     LLM_PROVIDER_LMSTUDIO,     /* LM Studio: OpenAI-compatible, default port 1234 */
-    LLM_PROVIDER_CUSTOM        /* any other OpenAI-compatible server (host/port/path set by the user) */
+    LLM_PROVIDER_CUSTOM,       /* any other OpenAI-compatible server (host/port/path set by the user) */
+    LLM_PROVIDER_BUILTIN       /* llama.cpp's llama-server, started and stopped by Jix itself (OpenAI-compatible, default port 8088) */
 } LlmProvider;
 
-#define LLM_PROVIDER_COUNT 3
+#define LLM_PROVIDER_COUNT 4
 
 typedef struct {
     LlmProvider provider;

@@ -140,7 +140,7 @@ class GhidraAnalysisLiveTest(unittest.TestCase):
         class Llm:
             requests = prompt_tokens = completion_tokens = 0
 
-            def chat(self, messages, json_mode=False, max_tokens=None):
+            def chat(self, messages, json_mode=False, max_tokens=None, schema=None):
                 from bridge.llm_client import Reply
                 return Reply(text='{"name": "probe_function", "confidence": 0.9, "summary": "Probe."}')
 
