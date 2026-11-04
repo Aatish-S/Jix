@@ -25,8 +25,8 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import protocol as P
-from .mcp_tools import (EDIT_ALL, EDIT_LEVELS, EDIT_SAFE, MAX_TEXT, Param, Tool, ToolError, allowed, build_tools, clean,
-                        clip, r_program_info)
+from .mcp_tools import (EDIT_ALL, EDIT_LEVELS, EDIT_SAFE, MAX_TEXT, NEEDS_LLM, Param, Tool, ToolError, allowed, build_tools,
+                        clean, clip, r_program_info)
 from .server import is_loopback
 
 log = logging.getLogger("bridge.mcp")
@@ -49,6 +49,8 @@ INSTRUCTIONS = (
     "get_pe_info / get_memory_map (what kind of file, packed?).\n"
     "- Decompiler output is only as good as the types: set_function_signature, create_struct and retype_variable fix them when the server allows edits (all undoable).\n"
     "- Use save_note for what you work out about a function and get_notes before re-reading it; notes persist in the project.\n"
+    "- Whole-program naming: get_annotation_queue lists what to do next, callees first (summarise a function, then the ones that call it); "
+    "if the server has a local model, auto_annotate does the same in the background.\n"
     "- Edits (set_comment, rename_function, ...) are only offered when the server allows them; each one is journaled and undo_edit reverts it."
 )
 
@@ -157,11 +159,12 @@ def _text_result(text: str, is_error: bool = False) -> dict:
 
 
 class McpServer:
-    def __init__(self, caller: Any, edits: str = "safe"):
+    def __init__(self, caller: Any, edits: str = "safe", llm: dict | None = None):
         if edits not in EDIT_LEVELS:
             raise ValueError(f"edits must be one of {EDIT_LEVELS}")
         self.caller = caller
         self.edits = edits
+        self.llm = llm  # {model, dialect, host, port, ...} for auto_annotate; None = that tool is not offered
         self.tools = {t.name: t for t in build_tools()}
         self.initialized = False
 
@@ -232,7 +235,7 @@ class McpServer:
             "annotations": {"readOnlyHint": False, "destructiveHint": False, "idempotentHint": True, "openWorldHint": False},
         }]
         for t in self.tools.values():
-            if allowed(t, self.edits):
+            if allowed(t, self.edits) and (t.name not in NEEDS_LLM or self.llm):
                 out.append({"name": t.name, "title": t.title or t.name, "description": t.description,
                             "inputSchema": t.input_schema(), "annotations": t.annotations()})
         return out
@@ -242,6 +245,8 @@ class McpServer:
             if name == "open_program":
                 return _text_result(self._open_program(args))
             tool = self.tools[name]
+            if tool.name in NEEDS_LLM and not self.llm:
+                raise ToolError(f"{name} needs a local model: start the server with --llm-model NAME (and --llm-dialect, --llm-port).")
             if not allowed(tool, self.edits):
                 level = "all" if tool.access == EDIT_ALL else "safe"
                 raise ToolError(f"{name} is not enabled on this server. Start it with --edits {level} (or all) to allow it.")
@@ -261,6 +266,14 @@ class McpServer:
             return _text_result(f"{name} failed with an internal error (see the server's stderr).", True)
 
     def _apply_policy(self, tool: Tool, params: dict) -> None:
+        if tool.method == "annotate_start":  # flat tool arguments -> the bridge's {llm, options, resume}
+            dry = bool(params.pop("dry_run", False))
+            resume = bool(params.pop("resume", False))
+            options = {k: params.pop(k) for k in list(params) if k not in ("source",)}
+            options.update(apply=not dry, include_named=False, variables=False)  # naming new functions only, whatever the client asks
+            params.clear()
+            params.update(llm=self.llm, options=options, resume=resume)
+            return
         if tool.access in (EDIT_SAFE, EDIT_ALL) and tool.method != "journal_undo":
             params["source"] = "agent-auto"  # no human approved it: the Jix edit history says so, and offers Undo
         if tool.method == "rename_function" and self.edits == "safe":
@@ -383,8 +396,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--project-dir", type=Path, help="where Ghidra keeps its projects (default: the Jix window's, if present)")
     ap.add_argument("--ghidra-dir", help="Ghidra install folder (default: GHIDRA_INSTALL_DIR or auto-detect)")
     ap.add_argument("--no-analyze", action="store_true", help="skip Ghidra's auto-analysis when opening a program")
+    g = ap.add_argument_group("local model (enables the auto_annotate tool)")
+    g.add_argument("--llm-model", help="model name on a local server (Ollama or an OpenAI-compatible one such as LM Studio)")
+    g.add_argument("--llm-dialect", choices=("ollama", "openai"), default="openai")
+    g.add_argument("--llm-host", default="127.0.0.1", help="must be this machine")
+    g.add_argument("--llm-port", type=int, default=0, help="default: 11434 for ollama, 1234 for openai")
+    g.add_argument("--llm-ctx", type=int, default=0, help="context size to request (Ollama)")
     ap.add_argument("-v", "--verbose", action="store_true")
     return ap.parse_args(argv)
+
+
+def llm_from_args(args: argparse.Namespace) -> dict | None:
+    if not args.llm_model:
+        return None
+    cfg = {"model": args.llm_model, "dialect": args.llm_dialect, "host": args.llm_host, "port": args.llm_port, "num_ctx": args.llm_ctx}
+    from .annotate_service import llm_from_params
+
+    llm_from_params(cfg)  # fail at start-up (e.g. a non-loopback host), not on the first call
+    return cfg
 
 
 def build_local(args: argparse.Namespace) -> tuple[LocalCaller, Any]:
@@ -402,7 +431,7 @@ def build_local(args: argparse.Namespace) -> tuple[LocalCaller, Any]:
     pyghidra.start()  # boots the JVM
     project_dir = args.project_dir or default_project_dir()
     project_dir.mkdir(parents=True, exist_ok=True)
-    manager = ProgramManager(make_opener(pyghidra, project_dir, not args.no_analyze))
+    manager = ProgramManager(make_opener(pyghidra, project_dir, not args.no_analyze), state_dir=project_dir / "annotate")
     program = args.program.resolve() if args.program else None
     workspace = args.workspace.resolve() if args.workspace else (program.parent if program else Path.cwd())
     manager.workspace_open({"path": str(workspace)})
@@ -428,7 +457,7 @@ def main(argv: list[str] | None = None) -> int:
             log.info("attached to the Jix bridge at %s", args.attach)
         else:
             caller, manager = build_local(args)
-        server = McpServer(caller, args.edits)
+        server = McpServer(caller, args.edits, llm_from_args(args))
         log.info("Jix MCP server %s ready (edits: %s)", VERSION, args.edits)
         server.serve(sys.stdin.buffer, out)
     except (ValueError, P.BridgeError) as e:

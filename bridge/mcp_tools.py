@@ -592,6 +592,66 @@ def _offset() -> Param:
     return Param("offset", "integer", "skip this many results: the next page", lo=0, hi=1_000_000)
 
 
+# ---- batch annotation ----------------------------------------------------------------------------------------------------
+
+
+def r_annotate_start(r: dict) -> str:
+    mode = "dry run (nothing is changed)" if r.get("dry_run") else "editing the program (every change is journaled; undo_edit reverts it)"
+    return (f"Started annotating {clean(r.get('program'), 100)} leaf-first: {mode}. "
+            "Call auto_annotate_status to follow it; it can be stopped with auto_annotate_stop.\n")
+
+
+def _prop_line(p: dict) -> str:
+    st = p.get("status")
+    if p.get("name"):
+        head = f"{p.get('address')} {clean(p.get('old_name'), 40)} -> {clean(p['name'], 60)} [{st}, confidence {p.get('confidence', 0):.2f}]"
+    else:
+        head = f"{p.get('address')} {clean(p.get('old_name'), 40)} [{st}: {clean(p.get('reason'), 100)}]"
+    return head + (f"  {clean(p['summary'], 140)}" if p.get("summary") else "")
+
+
+def r_annotate_status(r: dict) -> str:
+    if r.get("state") == "idle":
+        return "No annotation run has been started in this session.\n"
+    out = [f"state: {r.get('state')}" + (f" ({r.get('stopped')})" if r.get("stopped") else "")]
+    if r.get("error"):
+        out.append(f"error: {clean(r['error'], 300)}")
+    if r.get("phase"):
+        prog = f"{r.get('done', 0)}/{r['total']}" if r.get("total") is not None else ""
+        out.append(f"phase: {r['phase']} {prog}".rstrip())
+    counts = r.get("counts") or {k: r.get(k, 0) for k in ("renamed", "proposed", "abstained", "failed", "skipped")}
+    out.append("so far: " + (", ".join(f"{v} {k}" for k, v in counts.items() if v) or "nothing yet"))
+    if r.get("model_usage"):
+        u = r["model_usage"]
+        out.append(f"model: {u.get('requests', 0)} requests, {u.get('prompt_tokens', 0)} prompt + {u.get('completion_tokens', 0)} reply tokens")
+    props = r.get("proposals") or r.get("recent") or []
+    if props:
+        out.append("recent:" if not r.get("proposals") else "all results:")
+        out.extend("  " + _prop_line(p) for p in props)
+    return "\n".join(out) + "\n"
+
+
+def r_annotate_stop(r: dict) -> str:
+    return "Stopped the annotation run.\n" + r_annotate_status(r) if r.get("stopped") else "No annotation run is in progress.\n"
+
+
+def r_queue(r: dict) -> str:
+    batch = r.get("batch", [])
+    out = [f"{r.get('remaining', 0)} functions still need a summary (of {r.get('total_functions', 0)}); "
+           f"{r.get('cycles', 0)} groups of mutually recursive functions. Next {len(batch)}, callees first:"]
+    for b in batch:
+        out.append(f"{b['address']} {clean(b['name'], 60)} ({b['size']} bytes, depth {b['depth']})")
+        for c in b.get("callees_understood", []):
+            out.append(f"    calls {clean(c['name'], 60)}: {clean(c['summary'], 140)}")
+        if b.get("callees_not_understood"):
+            out.append("    also calls (not understood yet): " + ", ".join(clean(x, 40) for x in b["callees_not_understood"]))
+        if b.get("imports"):
+            out.append("    library functions: " + ", ".join(clean(x, 40) for x in b["imports"]))
+    if batch:
+        out.append("For each: analyze_function, then save_note (its summary) and rename_function. Call this again for the next batch.")
+    return "\n".join(out) + "\n"
+
+
 def build_tools() -> list[Tool]:
     t = Tool
     P = Param
@@ -725,6 +785,29 @@ def build_tools() -> list[Tool]:
           "Describe a data type by name: a structure's fields, an enum's values, a typedef's target. Check that a type exists (and its layout) "
           "before using it in set_function_signature, retype_variable or create_struct.",
           [P("name", "string", "type name, e.g. MyStruct or uint", required=True, max_len=120)], READ, "get_type", r_type, "Describe a type"),
+        t("get_annotation_queue",
+          "The next functions to understand, callees before callers, with what is already known about the functions each one calls. "
+          "Work through it for whole-program naming: analyze_function each entry, save_note its summary, rename_function it, then ask "
+          "again. Functions that have a saved summary drop out of the queue.",
+          [P("count", "integer", "how many functions to return (default 5)", lo=1, hi=25, default=5),
+           P("min_size", "integer", "skip functions smaller than this many bytes (default 16)", lo=0, hi=1 << 20, default=16),
+           P("include_named", "boolean", "also list functions that already have a real name")],
+          READ, "annotation_queue", r_queue, "Annotation queue"),
+        t("auto_annotate",
+          "Start a background run that names and summarises unnamed functions with the server's own local model, leaf-first (callees before "
+          "callers, so each prompt includes what the callees do). Edits are journaled (source agent-auto) and undoable. Use dry_run to see "
+          "proposals without changing anything. Follow it with auto_annotate_status.",
+          [P("max_functions", "integer", "stop after this many functions (default 25; 0 = all)", lo=0, hi=1000000, default=25),
+           P("min_size", "integer", "skip functions smaller than this many bytes (default 16)", lo=0, hi=1 << 20, default=16),
+           P("dry_run", "boolean", "propose names without changing the program"),
+           P("comments", "boolean", "also write each summary as the function's plate comment (default true)", default=True),
+           P("resume", "boolean", "continue an earlier run of this program instead of starting over")],
+          EDIT_SAFE, "annotate_start", r_annotate_start, "Auto-annotate"),
+        t("auto_annotate_status", "Progress of the auto_annotate run: counts, the latest names, and what was left undone.",
+          [P("results", "boolean", "list every result, not only the latest"), P("last", "integer", "how many recent results (default 10)", lo=0, hi=200, default=10)],
+          READ, "annotate_status", r_annotate_status, "Auto-annotate status"),
+        t("auto_annotate_stop", "Stop the auto_annotate run (what it has done so far stays, and can be undone with undo_edit).",
+          [], NOTES, "annotate_stop", r_annotate_stop, "Stop auto-annotate"),
         t("get_notes",
           "Search the notes saved for this program: function summaries and free notes, kept in the project between sessions. Check here before reading a function again.",
           [P("filter", "string", "part of a name, address or text", max_len=120), _limit(30), _offset()], READ, "notes_list", r_notes, "Get notes"),
@@ -781,6 +864,9 @@ def build_tools() -> list[Tool]:
            P("new_name", "string", "letters, digits and underscores", required=True, max_len=128)],
           EDIT_ALL, "rename_variable", r_rename_variable, "Rename a variable"),
     ]
+
+
+NEEDS_LLM = frozenset({"auto_annotate"})  # offered only when the server was given a model to use
 
 
 def allowed(tool: Tool, edits: str) -> bool:

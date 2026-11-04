@@ -273,6 +273,35 @@ class CallGraphTest(unittest.TestCase):
         self.assertEqual(self.b.reachable_imports({"function": "orphan"})["imports"], [])
 
 
+class WholeGraphTest(unittest.TestCase):
+    def setUp(self):
+        self.b = FakeBackend(make_world())
+
+    def rows(self, **p):
+        return {r["name"]: r for r in self.b.call_graph(p)["functions"]}
+
+    def test_every_internal_function_with_its_callees_and_imports(self):
+        res = self.b.call_graph({})
+        by = {r["name"]: r for r in res["functions"]}
+        self.assertEqual(res["total"], len(res["functions"]))
+        self.assertNotIn("0x0000e000", [r["address"] for r in res["functions"]])  # the external printf itself is not a node
+        self.assertEqual(by["main"]["callees"], ["0x00002000", "0x00003000"])
+        self.assertEqual(by["parse"]["callees"], ["0x00004000"])
+        self.assertEqual(by["copy_in"]["callees"], ["0x00002000"])  # the recursion is visible
+        self.assertEqual(by["copy_in"]["imports"], ["strcpy"])
+        self.assertEqual(by["parse"]["imports"], ["CreateFileW"])
+        self.assertEqual((by["log"]["callees"], by["log"]["imports"]), ([], ["printf"]))  # a stub resolves to its import
+        self.assertEqual(by["orphan"]["callees"], [])
+
+    def test_paging_and_min_size(self):
+        first = self.b.call_graph({"limit": 2})
+        self.assertEqual((len(first["functions"]), first["offset"]), (2, 0))
+        rest = self.b.call_graph({"offset": 2, "limit": 100})
+        self.assertEqual(first["total"], len(first["functions"]) + len(rest["functions"]))
+        self.assertEqual(set(self.rows(min_size=41)), set())  # nothing is bigger than the default size
+        self.assertNotIn("printf", self.rows(min_size=7))  # the 6-byte stub is dropped by min_size
+
+
 class DangerousCallsTest(unittest.TestCase):
     def setUp(self):
         self.w = make_world()

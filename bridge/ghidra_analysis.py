@@ -61,6 +61,7 @@ class AnalysisMixin:
 
     def analysis_methods(self) -> dict:
         return {
+            "call_graph": self.call_graph,
             "call_paths": self.call_paths,
             "call_tree": self.call_tree,
             "reachable_imports": self.reachable_imports,
@@ -195,6 +196,29 @@ class AnalysisMixin:
                     found[self._gn(c)] = None
         found.pop(node, None)
         return sorted(found, key=self._gsort)
+
+    def call_graph(self, params: dict) -> dict:
+        """The direct call graph of the whole program, a page of functions at a time (for batch annotation and exports).
+
+        Each function lists the entry addresses of the program's own functions it calls (stubs resolved to their target)
+        and the names of the library functions it uses.
+        params: offset (int, 0), limit (int, 1000), min_size (int, 0)
+        """
+        offset = P.int_param(params, "offset", 0, 0, 1 << 31)
+        limit = P.int_param(params, "limit", 1000, 1, 5000)
+        min_size = P.int_param(params, "min_size", 0, 0, 1 << 31)
+        with self._lock:
+            rows = [f for f in self._get_function_index() if not f["external"] and f["size"] >= min_size]
+            out = []
+            for f in rows[offset : offset + limit]:
+                off = int(f["address"], 16)
+                callees = self._g_callees(("f", off))
+                out.append({
+                    **f,
+                    "callees": [_hex(n[1]) for n in callees if n[0] == "f"],
+                    "imports": [n[1] for n in callees if n[0] == "x"],
+                })
+            return {"total": len(rows), "offset": offset, "functions": out}
 
     def _node_for(self, text: str) -> tuple:
         try:

@@ -28,6 +28,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--port", type=int, default=9876)
     ap.add_argument("--project-dir", type=Path, default=Path(".ghidra_projects"),
                     help="where Ghidra stores its project (analysis is reused on re-run)")
+    ap.add_argument("--state-dir", type=Path, default=None,
+                    help="where batch annotation keeps its resume files (default: <project-dir>/annotate)")
     ap.add_argument("--no-analyze", action="store_true", help="skip auto-analysis")
     ap.add_argument("--idle-timeout", type=float, default=300.0,
                     help="seconds before an idle client is disconnected")
@@ -117,7 +119,8 @@ def main(argv: list[str] | None = None) -> int:
     pyghidra.start()  # boots the JVM; must precede any ghidra.* import
 
     args.project_dir.mkdir(parents=True, exist_ok=True)
-    manager = ProgramManager(make_opener(pyghidra, args.project_dir, not args.no_analyze))
+    state_dir = args.state_dir or (args.project_dir / "annotate")
+    manager = ProgramManager(make_opener(pyghidra, args.project_dir, not args.no_analyze), state_dir=state_dir)
     if args.workspace is not None:
         manager.workspace_open({"path": str(args.workspace)})
     if args.binary is not None:

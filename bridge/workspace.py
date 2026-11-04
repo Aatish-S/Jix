@@ -67,6 +67,7 @@ PROGRAM_METHODS = (
     "rename_variable",
     "set_comment",
     # deeper analysis and type edits (ghidra_analysis.py)
+    "call_graph",
     "call_paths",
     "call_tree",
     "reachable_imports",
@@ -136,8 +137,11 @@ def scan(root: Path, show_all: bool = False) -> tuple[list[dict], bool]:
 
 
 class ProgramManager:
-    def __init__(self, opener: Opener):
+    def __init__(self, opener: Opener, state_dir: Path | None = None):
+        from .annotate_service import AnnotateService
+
         self._opener = opener
+        self._annotate = AnnotateService(self, state_dir)
         self._lock = threading.RLock()  # guards the fields below
         self._call_lock = threading.RLock()  # held while a request runs on the backend
         self._root: Path | None = None
@@ -164,7 +168,16 @@ class ProgramManager:
         }
         for name in PROGRAM_METHODS:
             m[name] = self._delegate(name)
+        m.update(self._annotate.methods())
         return m
+
+    def current_program(self) -> str | None:
+        """Relative path of the program that is open and ready, else None."""
+        with self._lock:
+            return self._program if self._backend is not None else None
+
+    def delegate(self, name: str) -> Callable[[dict], Any]:
+        return self._delegate(name)
 
     def _delegate(self, name: str) -> Callable[[dict], Any]:
         def call(params: dict) -> Any:
@@ -278,6 +291,7 @@ class ProgramManager:
                 raise RuntimeError(self._error)
 
     def close(self) -> None:
+        self._annotate.shutdown()
         w = self._worker
         if w is not None and w.is_alive():
             w.join(timeout=5)
@@ -286,6 +300,8 @@ class ProgramManager:
     # -- internals -----------------------------------------------------------
 
     def _resolve(self, root: Path, raw: str) -> Path:
+        if os.sep != "\\":
+            raw = raw.replace("\\", "/")  # clients are Windows UIs: a backslash is always a separator
         p = Path(raw).expanduser()
         p = (p if p.is_absolute() else root / p).resolve()
         if not p.is_relative_to(root):
@@ -309,6 +325,7 @@ class ProgramManager:
         log.info("READY %s", rel)
 
     def _swap(self, backend: Any, closer: Callable[[], None] | None, rel: str | None) -> None:
+        self._annotate.cancel()  # a batch run must not carry on into the next program
         with self._call_lock:  # waits for in-flight requests on the old backend
             with self._lock:
                 old = self._closer
