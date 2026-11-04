@@ -525,15 +525,15 @@ class ServiceTest(unittest.TestCase):
         mgr = _manager(prog, Path(tempfile.mkdtemp()))
         m = mgr.methods()
         self.assertEqual(m["annotate_status"]({})["state"], "idle")
-        with FakeLlm(_respond) as srv:
+        gate = __import__("threading").Event()  # holds the first run open, so "busy" does not depend on timing
+        with FakeLlm(lambda msgs, body: (gate.wait(10), _respond(msgs, body))[1]) as srv:
             r = m["annotate_start"]({"llm": _llm_params(srv), "options": {"min_size": 16}, "resume": True})
             self.assertTrue(r["started"] and r["resume"])
+            self.assertEqual(m["annotate_status"]({})["state"], "running")
             with self.assertRaises(P.BridgeError) as c:
-                if m["annotate_status"]({})["state"] == "running":
-                    m["annotate_start"]({"llm": _llm_params(srv)})
-                else:
-                    raise P.BridgeError(W.BUSY, "finished too fast")
+                m["annotate_start"]({"llm": _llm_params(srv)})
             self.assertEqual(c.exception.code, W.BUSY)
+            gate.set()
             st = _wait(mgr)
         self.assertEqual((st["state"], st["counts"]["renamed"]), ("done", 5))
         self.assertEqual(prog.f[0x3000]["name"], "compute_crc32")

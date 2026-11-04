@@ -71,6 +71,9 @@ class AnnotateService:
         program = self.manager.current_program()
         if program is None:
             raise P.BridgeError(NOT_READY, "no program is open")
+        with self._lock:  # cheap check first: a second start while one is running must not wait on a network probe
+            if self._job is not None and self._job.running:
+                raise P.BridgeError(BUSY, "an annotation run is already in progress; stop it first")
         llm = llm_from_params(params.get("llm"))
         try:
             llm.check_reachable()  # fail now with a clear message instead of failing every function one by one
