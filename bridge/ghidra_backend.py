@@ -21,6 +21,7 @@ from collections import OrderedDict
 from typing import Any
 
 from . import protocol as P
+from .naming import needs_name
 from .ghidra_analysis import AnalysisMixin
 
 log = logging.getLogger("bridge.ghidra")
@@ -446,7 +447,8 @@ class GhidraBackend(AnalysisMixin):
 
     def rename_function(self, params: dict) -> dict:
         """params: function (address or name), new_name (identifier), source ('user' | 'agent' | 'agent-auto'),
-        only_if_unnamed (bool: refuse unless the function still has a generated name like FUN_...)"""
+        only_if_unnamed (bool: refuse unless the function still has a generated name like FUN_...),
+        name_mode ("unnamed" | "obfuscated": refuse unless the current name counts as unnamed under that mode)"""
         ref = P.str_param(params, "function", required=True)
         new = self._checked_name(params)
         source = self._source(params)
@@ -456,6 +458,9 @@ class GhidraBackend(AnalysisMixin):
                 raise P.BridgeError(P.INVALID_PARAMS, f"{func.getName()} is an imported library function and cannot be renamed")
             old = str(func.getName())
             if params.get("only_if_unnamed") and not UNNAMED_RE.match(old):
+                raise P.BridgeError(P.INVALID_PARAMS, f"needs approval: {old} already has a name")
+            mode = params.get("name_mode")  # "obfuscated": minified names (a, b1) count as unnamed too
+            if mode in ("unnamed", "obfuscated") and not needs_name(old, mode):
                 raise P.BridgeError(P.INVALID_PARAMS, f"needs approval: {old} already has a name")
             clash = self._name_taken(new, func)
             if clash is not None:

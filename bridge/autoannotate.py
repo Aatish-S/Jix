@@ -176,7 +176,8 @@ def plan_order(graph: CallGraph) -> Plan:
 class AnnotateConfig:
     min_size: int = 16  # skip functions smaller than this many bytes (stubs say nothing)
     max_functions: int = 0  # 0 = all
-    include_named: bool = False  # also re-name functions that already have a real name
+    include_named: bool = False  # also re-name functions that already have a real name (same as name_mode "all")
+    name_mode: str = "auto"  # which names count as unnamed: auto | unnamed | obfuscated | all (see naming.NAME_MODES)
     include_thunks: bool = False
     apply: bool = True  # False = dry run: propose, do not edit the program
     comments: bool = True  # write the summary as the function's plate comment
@@ -215,6 +216,10 @@ class AnnotateConfig:
                     for x in v:
                         int(str(x), 16)  # every entry must be a hex address: rejected now, not halfway through a run
                     setattr(cfg, k, tuple(str(x) for x in v))
+                elif k == "name_mode":
+                    if v not in N.NAME_MODES:
+                        raise ValueError("unknown name_mode")
+                    setattr(cfg, k, v)
                 elif k == "source" and v in ("user", "agent", "agent-auto"):
                     setattr(cfg, k, v)
             except (TypeError, ValueError):
@@ -429,6 +434,8 @@ class Annotator:
         self.counts = {"renamed": 0, "proposed": 0, "abstained": 0, "failed": 0, "skipped": 0}
         self.started = 0.0
         self.stopped_because = ""
+        self.mode_used = ""  # the name_mode the candidate list was built with (auto resolves to unnamed or obfuscated)
+        self.why_skipped: dict[str, int] = {}
         self._taken: set[str] = set()
 
     # -- public ------------------------------------------------------------------------------------------------------
@@ -448,7 +455,12 @@ class Annotator:
         self._seed_summaries()
         todo = self._candidates()
         total = len(todo)
-        self._progress(phase="annotating", total=total)
+        log.info("auto-annotation of %s: %d functions, %d to annotate (names: %s, %s)", self.state.program or "program",
+                 len(self.graph.nodes), total, self.mode_used, "dry run" if not cfg.apply else "applying")
+        if total == 0:
+            self.stopped_because = self._nothing_to_do()
+            log.warning("auto-annotation: %s (skipped: %s)", self.stopped_because, self.why_skipped)
+        self._progress(phase="annotating", total=total, name_mode=self.mode_used)
         errors_in_a_row = 0
         for i, addr in enumerate(todo):
             if self.cancel.is_set():
@@ -461,6 +473,8 @@ class Annotator:
             self.proposals.append(prop)
             self.counts[prop.status] = self.counts.get(prop.status, 0) + 1
             self.state.entries[f"0x{addr:08x}"] = prop.to_dict()
+            if prop.status == "failed" and self.counts["failed"] == 1:
+                log.warning("auto-annotation: first failure at %s (%s): %s", prop.address, prop.old_name, prop.reason)
             if prop.status == "failed" and prop.reason.startswith("model:"):
                 errors_in_a_row += 1
                 if errors_in_a_row >= cfg.max_consecutive_errors:
@@ -472,6 +486,7 @@ class Annotator:
                 self.state.save()
             self._progress(phase="annotating", total=total, done=i + 1, current=self.names.get(addr, ""))
         self.state.save()
+        log.info("auto-annotation ended: %s; %s", self.stopped_because or "finished", self.counts)
         return self._result(self.stopped_because or "finished")
 
     # -- planning ----------------------------------------------------------------------------------------------------
@@ -510,25 +525,62 @@ class Annotator:
                 break
 
     def _candidates(self) -> list[int]:
+        """The functions to annotate, in leaf-first order. Sets self.mode_used and self.why_skipped.
+
+        "auto" first looks for generated names (FUN_...) and, when there are none - typical for Android/DEX and other
+        obfuscated programs - falls back to minified names (a, b, a1).
+        """
+        cfg = self.cfg
+        requested = "all" if cfg.include_named else cfg.name_mode
+        out: list[int] = []
+        for mode in (("unnamed", "obfuscated") if requested == "auto" else (requested,)):
+            out, why = self._select(mode)
+            self.mode_used, self.why_skipped = mode, why
+            if out:
+                break
+        if requested == "auto" and self.mode_used == "obfuscated" and out:
+            log.info("auto-annotation: no generated names (FUN_...) found, using minified names instead")
+        if cfg.max_functions:
+            out = out[: cfg.max_functions]
+        return out
+
+    def _select(self, mode: str) -> tuple[list[int], dict[str, int]]:
         assert self.graph is not None and self.plan is not None
         cfg = self.cfg
         only = {int(x, 16) for x in cfg.only} if cfg.only else None
+        why = {"already_named": 0, "too_small": 0, "thunks": 0, "done_earlier": 0}
         out: list[int] = []
         for a in self.plan.order:
             n = self.graph.nodes[a]
             if only is not None and a not in only:
                 continue
-            if n.size < cfg.min_size or (n.thunk and not cfg.include_thunks):
+            if n.size < cfg.min_size:
+                why["too_small"] += 1
                 continue
-            if not cfg.include_named and not N.is_auto_name(n.name):
+            if n.thunk and not cfg.include_thunks:
+                why["thunks"] += 1
+                continue
+            if not N.needs_name(n.name, mode):
+                why["already_named"] += 1
                 continue
             prev = self.state.entries.get(n.hex)
             if prev and not cfg.redo and prev.get("status") in ("renamed", "proposed", "abstained"):
+                why["done_earlier"] += 1
                 continue
             out.append(a)
-        if cfg.max_functions:
-            out = out[: cfg.max_functions]
-        return out
+        return out, why
+
+    def _nothing_to_do(self) -> str:
+        """Why the list is empty, short enough for the window's status line."""
+        w, parts = self.why_skipped, []
+        for key, label in (("already_named", "already named"), ("too_small", "too small"), ("thunks", "thunks"),
+                           ("done_earlier", "done earlier")):
+            if w.get(key):
+                parts.append(f"{w[key]} {label}")
+        text = "nothing to annotate" + (f" ({', '.join(parts)})" if parts else "")
+        if w.get("already_named") and self.mode_used != "all":
+            text += "; set Names to All"
+        return text[:115]
 
     # -- one function ------------------------------------------------------------------------------------------------
 
@@ -566,7 +618,8 @@ class Annotator:
             return prop
         try:
             r = self.caller.call("rename_function", {"function": node.hex, "new_name": name, "source": self.cfg.source,
-                                                    "only_if_unnamed": not self.cfg.include_named})
+                                                    "only_if_unnamed": self.mode_used == "unnamed",
+                                                    "name_mode": self.mode_used})
             prop.journal_ids.append(r.get("journal_id"))
         except P.BridgeError as e:
             prop.status, prop.reason = "failed", f"rename: {e.message}"
@@ -653,6 +706,8 @@ class Annotator:
             "cycles": len(self.plan.cycles) if self.plan else 0,
             "max_depth": max(self.plan.depth.values(), default=0) if self.plan else 0,
             "counts": dict(self.counts),
+            "name_mode": self.mode_used,
+            "skipped_why": dict(self.why_skipped),
             "elapsed_s": round(time.monotonic() - self.started, 1),
             "model_usage": usage,
             "proposals": [p.to_dict() for p in self.proposals],

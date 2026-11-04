@@ -8,12 +8,16 @@
 #include "cJSON.h"
 #include "llm.h"
 
+/* Which function names count as "still needs a name" (sent to the bridge as options.name_mode). */
+enum { ANN_NAMES_AUTO = 0, ANN_NAMES_UNNAMED, ANN_NAMES_OBFUSCATED, ANN_NAMES_ALL, ANN_NAME_MODES };
+
 typedef struct {
     int max_functions; /* 0 = all */
     int min_size;
     int dry_run;
     int comments;
     int resume;
+    int name_mode; /* ANN_NAMES_* */
 } AnnOptions;
 
 typedef struct {
@@ -28,6 +32,10 @@ typedef struct {
 } AnnStatus;
 
 void annotate_options_defaults(AnnOptions *o);
+/* The bridge's word for a mode ("auto", "unnamed", "obfuscated", "all"); out-of-range values read as "auto". */
+const char *annotate_name_mode_id(int mode);
+/* What the Annotate window shows for a mode. */
+const char *annotate_name_mode_label(int mode);
 /* The "annotate_start" parameters {llm, options, resume}. NULL when the model settings cannot be used (no model name). */
 cJSON *annotate_build_start(const LlmConfig *llm, const AnnOptions *o, char *err, size_t errn);
 /* Fills `st` from an annotate_status result (missing fields stay 0/empty). Returns 0, or -1 if `result` is not an object. */

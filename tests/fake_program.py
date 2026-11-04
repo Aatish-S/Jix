@@ -7,6 +7,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from bridge import protocol as P  # noqa: E402
+from bridge.naming import needs_name  # noqa: E402
 
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 UNNAMED_RE = re.compile(r"^(FUN_|SUB_|sub_|thunk_FUN_|thunk_SUB_|LAB_)")
@@ -95,6 +96,8 @@ class FakeProgram:
         if not NAME_RE.match(new):
             raise P.BridgeError(P.INVALID_PARAMS, "new_name must be an identifier")
         if p.get("only_if_unnamed") and not UNNAMED_RE.match(x["name"]):
+            raise P.BridgeError(P.INVALID_PARAMS, f"needs approval: {x['name']} already has a name")
+        if p.get("name_mode") in ("unnamed", "obfuscated") and not needs_name(x["name"], p["name_mode"]):
             raise P.BridgeError(P.INVALID_PARAMS, f"needs approval: {x['name']} already has a name")
         if any(o["name"] == new for o in self.f.values() if o is not x):
             raise P.BridgeError(P.INVALID_PARAMS, f"a function named {new!r} already exists")

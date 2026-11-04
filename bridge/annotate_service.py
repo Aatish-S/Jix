@@ -14,7 +14,7 @@ from typing import Any
 
 from . import protocol as P
 from .autoannotate import AnnotateConfig, AnnotateJob, next_batch
-from .llm_client import LlmClient, LlmConfig
+from .llm_client import LlmClient, LlmConfig, LlmError
 
 LLM_FIELDS = {"model": str, "dialect": str, "host": str, "port": int, "path": str, "api_key": str, "num_ctx": int,
               "timeout_s": float, "temperature": float, "max_tokens": int, "think": bool}
@@ -72,6 +72,10 @@ class AnnotateService:
         if program is None:
             raise P.BridgeError(NOT_READY, "no program is open")
         llm = llm_from_params(params.get("llm"))
+        try:
+            llm.check_reachable()  # fail now with a clear message instead of failing every function one by one
+        except LlmError as e:
+            raise P.BridgeError(NOT_READY, str(e))
         opts = params.get("options") or {}
         if not isinstance(opts, dict):
             raise P.BridgeError(P.INVALID_PARAMS, "'options' must be an object")

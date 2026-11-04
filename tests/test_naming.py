@@ -80,5 +80,25 @@ class ScoreTest(unittest.TestCase):
         self.assertEqual(N.score_name("a_b", "a_b").char_ratio, 1.0)
 
 
+class ObfuscatedNameTest(unittest.TestCase):
+    def test_minified_names_are_recognised(self):
+        for name in ("a", "b", "ab", "a1", "A", "q6", "x$a", "pkg.Cls.a", "q6/b2$a::b", "_a", "lI1", "Il", "O0"):
+            self.assertTrue(N.is_obfuscated_name(name), name)
+
+    def test_real_names_are_not(self):
+        for name in ("invokeSuspend", "run", "main", "DllMain", "onCreate", "get", "compute_crc32", "<init>", "", "abc"):
+            self.assertFalse(N.is_obfuscated_name(name), name)
+
+    def test_needs_name_by_mode(self):
+        self.assertTrue(N.needs_name("FUN_00401000", "unnamed"))
+        self.assertFalse(N.needs_name("a", "unnamed"))
+        self.assertTrue(N.needs_name("a", "obfuscated"))
+        self.assertTrue(N.needs_name("FUN_00401000", "obfuscated"))
+        self.assertFalse(N.needs_name("invokeSuspend", "obfuscated"))
+        self.assertFalse(N.needs_name("run", "obfuscated"))  # a real name that merely looks generic is left alone
+        self.assertTrue(N.needs_name("invokeSuspend", "all"))
+        self.assertIn("auto", N.NAME_MODES)
+
+
 if __name__ == "__main__":
     unittest.main()

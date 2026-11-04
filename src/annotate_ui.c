@@ -30,6 +30,20 @@ void annotate_options_defaults(AnnOptions *o)
     o->dry_run = 0;
     o->comments = 1;
     o->resume = 0;
+    o->name_mode = ANN_NAMES_AUTO; /* FUN_ names first; minified names (a, b1) when there are none - what Android/DEX programs have */
+}
+
+const char *annotate_name_mode_id(int mode)
+{
+    static const char *const ids[ANN_NAME_MODES] = {"auto", "unnamed", "obfuscated", "all"};
+    return mode >= 0 && mode < ANN_NAME_MODES ? ids[mode] : ids[0];
+}
+
+const char *annotate_name_mode_label(int mode)
+{
+    static const char *const labels[ANN_NAME_MODES] = {"Auto (FUN_ first, then a/b1 style)", "Generated only (FUN_xxxx)",
+                                                       "Obfuscated (FUN_xxxx and a, b1 ...)", "All functions, even named"};
+    return mode >= 0 && mode < ANN_NAME_MODES ? labels[mode] : labels[0];
 }
 
 cJSON *annotate_build_start(const LlmConfig *llm, const AnnOptions *o, char *err, size_t errn)
@@ -51,6 +65,7 @@ cJSON *annotate_build_start(const LlmConfig *llm, const AnnOptions *o, char *err
     opt = cJSON_AddObjectToObject(p, "options");
     cJSON_AddNumberToObject(opt, "max_functions", o->max_functions < 0 ? 0 : o->max_functions);
     cJSON_AddNumberToObject(opt, "min_size", o->min_size < 0 ? 0 : o->min_size);
+    cJSON_AddStringToObject(opt, "name_mode", annotate_name_mode_id(o->name_mode));
     cJSON_AddBoolToObject(opt, "apply", !o->dry_run);
     cJSON_AddBoolToObject(opt, "comments", o->comments != 0);
     cJSON_AddBoolToObject(p, "resume", o->resume != 0);

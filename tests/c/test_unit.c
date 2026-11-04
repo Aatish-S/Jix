@@ -980,7 +980,16 @@ static void test_annotate_ui(void)
     CHECK(cJSON_GetObjectItem(opt, "max_functions")->valueint == 25);
     CHECK(cJSON_IsTrue(cJSON_GetObjectItem(opt, "apply")) && cJSON_IsTrue(cJSON_GetObjectItem(opt, "comments")));
     CHECK(cJSON_IsFalse(cJSON_GetObjectItem(p, "resume")));
+    CHECK(!strcmp(cJSON_GetObjectItem(opt, "name_mode")->valuestring, "auto")); /* the default copes with obfuscated programs */
     cJSON_Delete(p);
+
+    o.name_mode = ANN_NAMES_OBFUSCATED;
+    p = annotate_build_start(&c, &o, err, sizeof err);
+    CHECK(!strcmp(cJSON_GetObjectItem(cJSON_GetObjectItem(p, "options"), "name_mode")->valuestring, "obfuscated"));
+    cJSON_Delete(p);
+    o.name_mode = 99;
+    CHECK(!strcmp(annotate_name_mode_id(o.name_mode), "auto") && !strcmp(annotate_name_mode_id(ANN_NAMES_ALL), "all"));
+    annotate_options_defaults(&o);
 
     llm_config_set_provider(&c, LLM_PROVIDER_CUSTOM);
     snprintf(c.api_key, sizeof c.api_key, "sk-local");

@@ -10,6 +10,7 @@ from __future__ import annotations
 import http.client
 import json
 import re
+import socket
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -149,6 +150,15 @@ class LlmClient:
             self.completion_tokens += reply.completion_tokens
             return reply
         raise last or LlmError("no reply")  # pragma: no cover
+
+    def check_reachable(self, timeout_s: float = 3.0) -> None:
+        """Raises LlmError at once when nothing listens at the model server's address (a cheap start-of-run check)."""
+        c = self.cfg
+        try:
+            socket.create_connection((c.host, c.effective_port), timeout=timeout_s).close()
+        except OSError as e:
+            raise LlmError(f"cannot reach the model server at {c.host}:{c.effective_port} - is it running with a model loaded? ({e})",
+                           retryable=True)
 
     def models(self) -> list[str]:
         """Names of the models the server offers (for a connection test)."""

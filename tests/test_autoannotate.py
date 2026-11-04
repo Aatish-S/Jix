@@ -291,6 +291,86 @@ class RunTest(unittest.TestCase):
             self.assertEqual(A.Annotator(program(), ScriptedLlm(SCRIPT), A.AnnotateConfig(), on_progress=boom).run()["stopped"], "finished")
 
 
+def dex_program():
+    """An Android/DEX-like program: no FUN_xxxx at all - minified names and real names instead."""
+    return FakeProgram([
+        fn(0x1000, name="a", size=200, callees=[0x2000]),
+        fn(0x2000, name="b1", size=120),
+        fn(0x3000, name="invokeSuspend", size=90, callees=[0x2000]),
+        fn(0x4000, name="onCreate", size=80),
+    ])
+
+
+DEX_SCRIPT = {"0x00001000": ans("start_screen"), "0x00002000": ans("read_settings"), "0x00003000": ans("resume_task"),
+              "0x00004000": ans("create_activity")}
+
+
+class NameModeTest(unittest.TestCase):
+    def run_it(self, prog=None, **cfg):
+        prog = prog or dex_program()
+        llm = ScriptedLlm(DEX_SCRIPT)
+        a = A.Annotator(prog, llm, A.AnnotateConfig(**cfg), program_name="classes.dex")
+        return prog, llm, a, a.run()
+
+    def names(self, prog):
+        return {x["addr"]: x["name"] for x in prog.f.values()}
+
+    def test_auto_falls_back_to_minified_names_when_there_is_no_fun_name(self):
+        prog, llm, a, res = self.run_it()  # the default mode
+        n = self.names(prog)
+        self.assertEqual((n[0x1000], n[0x2000]), ("start_screen", "read_settings"))
+        self.assertEqual((n[0x3000], n[0x4000]), ("invokeSuspend", "onCreate"))  # real names stay
+        self.assertEqual((res["name_mode"], res["counts"]["renamed"], res["stopped"]), ("obfuscated", 2, "finished"))
+        renames = [c[1] for c in prog.calls if c[0] == "rename_function"]
+        self.assertTrue(renames and all(r["name_mode"] == "obfuscated" and r["only_if_unnamed"] is False for r in renames))
+
+    def test_auto_prefers_generated_names_when_there_are_some(self):
+        prog = FakeProgram([fn(0x1000, size=100), fn(0x2000, name="a", size=100)])
+        llm = ScriptedLlm({"0x00001000": ans("do_work"), "0x00002000": ans("other_work")})
+        res = A.Annotator(prog, llm, A.AnnotateConfig(), program_name="x").run()
+        self.assertEqual((res["name_mode"], res["counts"]["renamed"]), ("unnamed", 1))
+        self.assertEqual(prog.f[0x2000]["name"], "a")
+
+    def test_unnamed_mode_on_a_dex_program_says_why_it_did_nothing(self):
+        with self.assertLogs("bridge.autoannotate", "WARNING") as logs:
+            prog, llm, a, res = self.run_it(name_mode="unnamed")
+        self.assertEqual(llm.requests, 0)
+        self.assertTrue(res["stopped"].startswith("nothing to annotate"), res["stopped"])
+        self.assertIn("4 already named", res["stopped"])
+        self.assertIn("Names", res["stopped"])  # tells the user which setting to change
+        self.assertLessEqual(len(res["stopped"]), 115)  # fits the window's status line
+        self.assertEqual(res["skipped_why"]["already_named"], 4)
+        self.assertTrue(any("nothing to annotate" in line for line in logs.output))
+
+    def test_all_mode_renames_real_names_too(self):
+        prog, llm, a, res = self.run_it(name_mode="all")
+        self.assertEqual(res["counts"]["renamed"], 4)
+        self.assertEqual(self.names(prog)[0x4000], "create_activity")
+
+    def test_include_named_still_means_all(self):
+        prog, llm, a, res = self.run_it(include_named=True)
+        self.assertEqual((res["name_mode"], res["counts"]["renamed"]), ("all", 4))
+
+    def test_the_bridge_refuses_to_rename_a_real_name_in_obfuscated_mode(self):
+        prog = dex_program()
+        with self.assertRaises(P.BridgeError):
+            prog.call("rename_function", {"function": "0x00004000", "new_name": "x_y", "name_mode": "obfuscated"})
+        prog.call("rename_function", {"function": "0x00001000", "new_name": "x_y", "name_mode": "obfuscated"})
+        self.assertEqual(prog.f[0x1000]["name"], "x_y")
+
+    def test_name_mode_is_validated(self):
+        self.assertEqual(A.AnnotateConfig.from_params({"name_mode": "obfuscated"}).name_mode, "obfuscated")
+        self.assertEqual(A.AnnotateConfig.from_params({}).name_mode, "auto")
+        with self.assertRaises(P.BridgeError):
+            A.AnnotateConfig.from_params({"name_mode": "everything"})
+
+    def test_first_failure_is_logged(self):
+        llm = ScriptedLlm({}, default=LlmError("model exploded", retryable=False))
+        with self.assertLogs("bridge.autoannotate", "WARNING") as logs:
+            A.Annotator(dex_program(), llm, A.AnnotateConfig(), program_name="classes.dex").run()
+        self.assertTrue(any("first failure" in line and "model exploded" in line for line in logs.output))
+
+
 class ResumeTest(unittest.TestCase):
     def test_a_stopped_run_continues_where_it_left_off(self):
         with tempfile.TemporaryDirectory() as d:
@@ -471,6 +551,19 @@ class ServiceTest(unittest.TestCase):
             self.assertEqual(c.exception.code, P.INVALID_PARAMS, llm)
         with self.assertRaises(P.BridgeError):
             m["annotate_start"]({"llm": {"model": "m"}, "options": "no"})
+
+    def test_a_dead_model_server_is_reported_before_anything_runs(self):
+        import socket
+        s = socket.socket()
+        s.bind(("127.0.0.1", 0))
+        port = s.getsockname()[1]
+        s.close()  # nothing listens here any more
+        mgr = _manager(program())
+        with self.assertRaises(P.BridgeError) as c:
+            mgr.methods()["annotate_start"]({"llm": {"model": "m", "dialect": "openai", "port": port}})
+        self.assertEqual(c.exception.code, W.NOT_READY)
+        self.assertIn("cannot reach the model server", c.exception.message)
+        self.assertEqual(mgr.methods()["annotate_status"]({})["state"], "idle")  # no job was created
 
     def test_needs_an_open_program(self):
         mgr = W.ProgramManager(lambda path: None)

@@ -3684,6 +3684,14 @@ static void draw_annotate(struct nk_context *ctx, int w, int h, int row_h)
         nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.ann_max, sizeof g.ann_max, nk_filter_decimal);
         nk_label(ctx, "Skip functions smaller than (bytes)", NK_TEXT_LEFT);
         nk_edit_string_zero_terminated(ctx, NK_EDIT_FIELD, g.ann_min, sizeof g.ann_min, nk_filter_decimal);
+        nk_label(ctx, "Names to improve", NK_TEXT_LEFT);
+        if (nk_combo_begin_label(ctx, annotate_name_mode_label(g.ann_opt.name_mode), nk_vec2(320, 4.0f * ((float)rh + 6)))) {
+            int m;
+            nk_layout_row_dynamic(ctx, (float)rh + 2, 1);
+            for (m = 0; m < ANN_NAME_MODES; m++)
+                if (nk_combo_item_label(ctx, annotate_name_mode_label(m), NK_TEXT_LEFT)) g.ann_opt.name_mode = m;
+            nk_combo_end(ctx);
+        }
         nk_layout_row_dynamic(ctx, rh + 2, 3);
         nk_checkbox_label(ctx, "Dry run (propose only)", &g.ann_opt.dry_run);
         nk_checkbox_label(ctx, "Write comments", &g.ann_opt.comments);

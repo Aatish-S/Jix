@@ -24,6 +24,35 @@ GENERIC_RE = re.compile(
 )
 AUTO_NAME_RE = re.compile(r"^(?:FUN|SUB|sub|thunk_FUN|thunk_SUB|LAB|DAT|PTR|func|loc|unk)_[0-9a-fA-F]+$")
 
+# Which functions batch annotation treats as "still needs a name".
+#   unnamed     only generated names (FUN_00401000, sub_401000 ...)
+#   obfuscated  generated names plus minified ones (a, b, ab, a1, lI1) - what Android/DEX and other obfuscated programs
+#               carry instead of FUN_xxxx. Real names that merely look generic (run, handler) are left alone.
+#   all         every function, even ones with a real name
+#   auto        "unnamed", and "obfuscated" when that leaves nothing to do
+NAME_MODES = ("auto", "unnamed", "obfuscated", "all")
+
+# The part of a name that matters: ``q6/b2$a::invokeSuspend`` -> ``invokeSuspend``, ``pkg.Cls.a`` -> ``a``.
+_LAST_PART_RE = re.compile(r"[^:./\\$]+$")
+_MINIFIED_RE = re.compile(r"^[A-Za-z_]{1,2}\d{0,2}$")
+_LOOKALIKE_RE = re.compile(r"^[IlO01_]{2,}$")  # lI1l0O style names made only of look-alike characters
+
+
+def is_obfuscated_name(name: str) -> bool:
+    """True for names a minifier produces: one or two letters (a, ab, a1) or only look-alike characters (lI1O)."""
+    m = _LAST_PART_RE.search((name or "").strip())
+    last = m.group(0) if m else ""
+    return bool(last) and bool(_MINIFIED_RE.match(last) or _LOOKALIKE_RE.match(last))
+
+
+def needs_name(name: str, mode: str) -> bool:
+    """Does a function called `name` count as unnamed under this mode? ("auto" behaves like "unnamed" here.)"""
+    if mode == "all":
+        return True
+    if is_auto_name(name):
+        return True
+    return mode == "obfuscated" and is_obfuscated_name(name)
+
 ABBREVIATIONS = {
     "buf": "buffer", "buff": "buffer", "len": "length", "str": "string", "cfg": "config", "conf": "config",
     "configuration": "config", "ctx": "context", "ctxt": "context", "mem": "memory", "msg": "message", "num": "number",

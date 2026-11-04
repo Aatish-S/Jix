@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import sys
 import threading
 from pathlib import Path
@@ -36,6 +37,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--min-size", type=int, default=16)
     ap.add_argument("--min-confidence", type=float, default=0.35)
     ap.add_argument("--time-limit", type=float, default=0.0, help="seconds, 0 = none")
+    ap.add_argument("--name-mode", choices=("auto", "unnamed", "obfuscated", "all"), default="auto",
+                    help="which names count as unnamed: FUN_xxxx only, minified ones too (Android/DEX), or everything; auto picks")
     ap.add_argument("--include-named", action="store_true", help="also rename functions that already have a real name")
     ap.add_argument("--variables", action="store_true", help="also rename parameters and locals")
     ap.add_argument("--no-comments", action="store_true")
@@ -43,11 +46,12 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--state", type=Path, help="resume file: continue a stopped run")
     ap.add_argument("-o", "--output", type=Path, help="write the full result (every proposal) as JSON")
     args = ap.parse_args(argv)
+    logging.basicConfig(level=logging.INFO, stream=sys.stderr, format="%(asctime)s %(levelname)-7s %(name)s: %(message)s")
     try:
         llm = llm_from_params({"model": args.llm_model, "dialect": args.llm_dialect, "host": args.llm_host, "port": args.llm_port,
                                "num_ctx": args.llm_ctx})
         cfg = AnnotateConfig(max_functions=args.max_functions, min_size=args.min_size, min_confidence=args.min_confidence,
-                             time_limit_s=args.time_limit, include_named=args.include_named, variables=args.variables,
+                             time_limit_s=args.time_limit, include_named=args.include_named, name_mode=args.name_mode, variables=args.variables,
                              comments=not args.no_comments, apply=not args.dry_run,
                              state_path=str(args.state) if args.state else None)
         manager = None

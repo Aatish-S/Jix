@@ -9,6 +9,7 @@ from typing import Any
 
 from .. import protocol as P
 from .. import workspace as W
+from ..naming import needs_name
 
 NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}$")
 UNNAMED_RE = re.compile(r"^(FUN_|SUB_|sub_|thunk_FUN_|thunk_SUB_|LAB_)")
@@ -204,6 +205,8 @@ class ToyWorld:
         if not NAME_RE.match(new):
             raise P.BridgeError(P.INVALID_PARAMS, "new_name must be an identifier: letters, digits and underscores, not starting with a digit")
         if p.get("only_if_unnamed") and not UNNAMED_RE.match(x["name"]):
+            raise P.BridgeError(P.INVALID_PARAMS, f"needs approval: {x['name']} already has a name")
+        if p.get("name_mode") in ("unnamed", "obfuscated") and not needs_name(x["name"], p["name_mode"]):
             raise P.BridgeError(P.INVALID_PARAMS, f"needs approval: {x['name']} already has a name")
         if any(o["name"] == new for o in self.f.values() if o is not x):
             raise P.BridgeError(P.INVALID_PARAMS, f"a function named {new!r} already exists")

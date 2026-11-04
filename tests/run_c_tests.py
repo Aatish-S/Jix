@@ -37,7 +37,7 @@ def build():
               f"-I{SRC}", f"-I{ROOT / 'third_party'}"]
     srcs = [str(SRC / s) for s in SOURCES] + [str(ROOT / "third_party" / "cJSON.c")]
     for name in ("test_unit", "test_net", "test_agent"):
-        subprocess.run(common + [str(ROOT / "tests" / "c" / f"{name}.c")] + srcs + ["-o", str(BUILD / name)] + (["-lws2_32"] if os.name == "nt" else ["-lm"]), check=True)
+        subprocess.run(common + [str(ROOT / "tests" / "c" / f"{name}.c")] + srcs + ["-o", str(BUILD / name)] + (["-lws2_32", "-lcrypt32"] if os.name == "nt" else ["-lm"]), check=True)
     if os.name == "nt":  # bridge_proc launches real child processes through Win32
         subprocess.run(common + [str(ROOT / "tests" / "c" / "test_proc.c"), str(SRC / "bridge_proc.c"), str(SRC / "netio.c"),
                                  "-o", str(BUILD / "test_proc"), "-lws2_32"], check=True)
