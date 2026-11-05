@@ -623,7 +623,7 @@ static void test_agent_core(void)
     int n;
 
     /* the registry: every schema is valid JSON, names are unique, only the three edit tools need approval */
-    CHECK(agent_tool_count() == 33);
+    CHECK(agent_tool_count() == 37); /* 33 analysis, driver and edit tools plus the 4 code map tools */
     for (i = 0; i < agent_tool_count(); i++) {
         const AgentTool *tl = agent_tool_at(i);
         cJSON *schema = cJSON_Parse(tl->schema);
@@ -635,7 +635,12 @@ static void test_agent_core(void)
     CHECK(writes == 6 && agent_tool_find("rename_function")->writes && agent_tool_find("set_comment")->writes);
     CHECK(!agent_tool_find("get_function_code")->writes && agent_tool_find("run_shell") == NULL);
     tools = agent_tools_json();
-    CHECK(cJSON_GetArraySize(tools) == 33);
+    CHECK(cJSON_GetArraySize(tools) == 37);
+    /* the code map tools only read, are known to the bridge's tool_call, and are all offered */
+    CHECK(agent_tool_find("build_code_map") && !agent_tool_find("build_code_map")->writes);
+    CHECK(agent_tool_find("code_map_overview") && !agent_tool_find("code_map_overview")->writes);
+    CHECK(agent_tool_find("code_map_find") && !agent_tool_find("code_map_find")->writes);
+    CHECK(agent_tool_find("code_map_explain") && !agent_tool_find("code_map_explain")->writes);
     t = cJSON_GetArrayItem(tools, 0);
     CHECK(strcmp(cJSON_GetObjectItem(t, "type")->valuestring, "function") == 0);
     CHECK(cJSON_GetObjectItem(cJSON_GetObjectItem(t, "function"), "parameters") != NULL);
@@ -1248,6 +1253,348 @@ static void test_palette(void)
     CHECK(pal_rank(labels, 0, "x", out, 16) == 0);
 }
 
+/* ---- code map view (mapview.c): driven with a fake bridge ---- */
+
+#include "mapview.h"
+
+static struct { char method[32]; char params[1200]; char tag[24]; } mvq[200];
+static int mvq_n;
+
+static int mv_fake_send(void *user, const char *method, cJSON *params, const char *tag)
+{
+    char *s = params ? cJSON_PrintUnformatted(params) : NULL;
+    (void)user;
+    if (mvq_n < 200) {
+        snprintf(mvq[mvq_n].method, sizeof mvq[mvq_n].method, "%s", method);
+        snprintf(mvq[mvq_n].params, sizeof mvq[mvq_n].params, "%s", s ? s : "");
+        snprintf(mvq[mvq_n].tag, sizeof mvq[mvq_n].tag, "%s", tag);
+        mvq_n++;
+    }
+    free(s);
+    cJSON_Delete(params);
+    return mvq_n;
+}
+
+static int mvq_last(const char *method)   /* index of the newest request of this method, or -1 */
+{
+    int i;
+    for (i = mvq_n - 1; i >= 0; i--)
+        if (strcmp(mvq[i].method, method) == 0) return i;
+    return -1;
+}
+
+static void mv_reply(MapView *mv, int idx, const char *result_json)
+{
+    char line[8192];
+    JrResponse r;
+    snprintf(line, sizeof line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":%s}", result_json);
+    CHECK(jr_parse_response(line, &r) == 0);
+    mv_on_response(mv, mvq[idx].tag, &r);
+    jr_free(&r);
+}
+
+static void mv_fail(MapView *mv, int idx, int code, const char *message)
+{
+    char line[512];
+    JrResponse r;
+    snprintf(line, sizeof line, "{\"jsonrpc\":\"2.0\",\"id\":1,\"error\":{\"code\":%d,\"message\":\"%s\"}}", code, message);
+    CHECK(jr_parse_response(line, &r) == 0);
+    mv_on_response(mv, mvq[idx].tag, &r);
+    jr_free(&r);
+}
+
+static const char *MV_READY_STATUS =
+    "{\"state\":\"ready\",\"built_at\":\"T1\",\"from_cache\":true,\"saved\":true,\"program\":{\"name\":\"app.apk\"},"
+    "\"stats\":{\"symbols\":46000,\"files\":5000,\"dirs\":800,\"imports\":10,\"library_functions\":30000,\"edges\":{\"calls\":99}},"
+    "\"summaries\":4,\"targets\":900,\"to_write\":896,\"job\":null}";
+
+static void mv_make_ready(MapView *mv)   /* connect, auto-load the saved map, load the root */
+{
+    mvq_n = 0;
+    mv_init(mv);
+    mv->send = mv_fake_send;
+    mv_set_active(mv, 1);
+    mv_poll(mv, 1000);
+    mv_reply(mv, mvq_last("map_status"), "{\"state\":\"idle\",\"saved\":true,\"program\":{\"name\":\"app.apk\"}}");
+    mv_reply(mv, mvq_last("map_build"), MV_READY_STATUS);
+}
+
+static void test_mapview(void)
+{
+    MapView mv;
+    char buf[200];
+    LlmConfig llm;
+    int i;
+
+    /* pure helpers */
+    mv_format_duration(5, buf, sizeof buf);
+    CHECK(strcmp(buf, "5 s") == 0);
+    mv_format_duration(600, buf, sizeof buf);
+    CHECK(strcmp(buf, "10 min") == 0);
+    mv_format_duration(11 * 3600 + 20 * 60, buf, sizeof buf);
+    CHECK(strcmp(buf, "11 h 20 min") == 0);
+    mv_format_duration(5 * 86400, buf, sizeof buf);
+    CHECK(strcmp(buf, "5 days") == 0);
+    memset(&llm, 0, sizeof llm);
+    snprintf(llm.host, sizeof llm.host, "127.0.0.1");
+    llm.port = 1234;
+    snprintf(llm.path, sizeof llm.path, "/v1/chat/completions");
+    mv_base_url(&llm, buf, sizeof buf);
+    CHECK(strcmp(buf, "http://127.0.0.1:1234/v1") == 0);
+    snprintf(llm.path, sizeof llm.path, "/api/chat");     /* Ollama: its OpenAI-compatible endpoint */
+    llm.port = 11434;
+    mv_base_url(&llm, buf, sizeof buf);
+    CHECK(strcmp(buf, "http://127.0.0.1:11434/v1") == 0);
+
+    /* nothing is sent until a program is open and the bridge is up */
+    mvq_n = 0;
+    mv_init(&mv);
+    mv.send = mv_fake_send;
+    mv_poll(&mv, 1000);
+    CHECK(mvq_n == 0);
+
+    /* a saved map loads by itself: status, then build (which only reads the file), then the root */
+    mv_make_ready(&mv);
+    CHECK(mv.state == MV_READY && mv.functions == 46000 && mv.library_functions == 30000 && mv.summaries == 4);
+    CHECK(strcmp(mv.program, "app.apk") == 0);
+    CHECK(mvq_last("map_children") >= 0 && strstr(mvq[mvq_last("map_children")].params, "\"d:.\""));
+    mv_reply(&mv, mvq_last("map_children"),
+             "{\"id\":\"d:.\",\"kind\":\"dir\",\"name\":\"app.apk\",\"total\":3,\"offset\":0,\"children\":["
+             "{\"id\":\"d:com\",\"kind\":\"dir\",\"name\":\"com\",\"path\":\"com\",\"children\":5},"
+             "{\"id\":\"d:y2\",\"kind\":\"dir\",\"name\":\"y2\",\"path\":\"y2\",\"children\":1,\"library\":true},"
+             "{\"id\":\"s:main@0x401000\",\"kind\":\"function\",\"name\":\"main\",\"path\":\"main\",\"address\":\"0x401000\","
+             "\"size\":40,\"role\":\"network\",\"summary\":\"Starts the app.\",\"flags\":[\"stale\"]}]}");
+    CHECK(mv.nrows == 4);
+    CHECK(strcmp(mv.rows[0].id, "d:.") == 0 && mv.rows[0].depth == 0 && mv.rows[0].expanded);
+    CHECK(mv.rows[1].depth == 1 && mv.rows[1].kind == MVK_DIR && mv.rows[2].library);
+    CHECK(mv.rows[3].kind == MVK_FUNC && mv.rows[3].stale && mv.rows[3].has_summary && strcmp(mv.rows[3].addr, "0x401000") == 0);
+
+    /* opening a folder pages: 2 of 5 then a "more" row, then the rest replaces it */
+    mvq_n = 0;
+    mv_toggle(&mv, 1);
+    CHECK(mvq_n == 1 && strcmp(mvq[0].method, "map_children") == 0 && strstr(mvq[0].params, "\"offset\":0"));
+    mv_reply(&mv, 0,
+             "{\"id\":\"d:com\",\"kind\":\"dir\",\"name\":\"com\",\"total\":5,\"offset\":0,\"children\":["
+             "{\"id\":\"f:com/A\",\"kind\":\"file\",\"name\":\"A\",\"path\":\"com/A\",\"children\":2},"
+             "{\"id\":\"f:com/B\",\"kind\":\"file\",\"name\":\"B\",\"path\":\"com/B\",\"children\":0}]}");
+    CHECK(mv.nrows == 7);
+    CHECK(strcmp(mv.rows[2].id, "f:com/A") == 0 && mv.rows[2].depth == 2);
+    CHECK(mv.rows[4].kind == MVK_MORE && strstr(mv.rows[4].name, "3 more") && strcmp(mv.rows[5].id, "d:y2") == 0);
+    mvq_n = 0;
+    mv_toggle(&mv, 4);                                     /* the "more" row */
+    CHECK(mvq_n == 1 && strstr(mvq[0].params, "\"offset\":2"));
+    mv_reply(&mv, 0,
+             "{\"id\":\"d:com\",\"kind\":\"dir\",\"name\":\"com\",\"total\":5,\"offset\":2,\"children\":["
+             "{\"id\":\"f:com/C\",\"kind\":\"file\",\"name\":\"C\",\"path\":\"com/C\"},"
+             "{\"id\":\"f:com/D\",\"kind\":\"file\",\"name\":\"D\",\"path\":\"com/D\"},"
+             "{\"id\":\"f:com/E\",\"kind\":\"file\",\"name\":\"E\",\"path\":\"com/E\"}]}");
+    CHECK(mv.nrows == 9);
+    for (i = 0; i < mv.nrows; i++) CHECK(mv.rows[i].kind != MVK_MORE);
+    CHECK(strcmp(mv.rows[6].id, "f:com/E") == 0 && strcmp(mv.rows[7].id, "d:y2") == 0);
+    mv_toggle(&mv, 1);                                     /* closing removes the whole block */
+    CHECK(mv.nrows == 4 && !mv.rows[1].expanded && mv.rows[1].fetched == 0);
+    mvq_n = 0;
+    mv_toggle(&mv, 1);                                     /* ... and opening again starts from the first page */
+    CHECK(mvq_n == 1 && strstr(mvq[0].params, "\"offset\":0"));
+    mv_toggle(&mv, 1);                                     /* closed before the answer came: the answer is dropped */
+    mv_reply(&mv, 0, "{\"id\":\"d:com\",\"kind\":\"dir\",\"name\":\"com\",\"total\":1,\"offset\":0,\"children\":["
+                     "{\"id\":\"f:com/A\",\"kind\":\"file\",\"name\":\"A\"}]}");
+    CHECK(mv.nrows == 4);
+
+    /* a failed request frees the row again */
+    mvq_n = 0;
+    mv_toggle(&mv, 1);
+    mv_fail(&mv, 0, -32004, "the code map is still being built");
+    CHECK(!mv.rows[1].loading && strstr(mv.msg, "still being built"));
+
+    /* showing an item: map_path, then one folder at a time, then select it */
+    mv_toggle(&mv, 1);
+    mv_reply(&mv, mvq_last("map_children"),
+             "{\"id\":\"d:com\",\"kind\":\"dir\",\"name\":\"com\",\"total\":2,\"offset\":0,\"children\":["
+             "{\"id\":\"f:com/A\",\"kind\":\"file\",\"name\":\"A\",\"path\":\"com/A\",\"children\":2},"
+             "{\"id\":\"f:com/B\",\"kind\":\"file\",\"name\":\"B\",\"path\":\"com/B\"}]}");
+    mv_toggle(&mv, 1);                                     /* collapse again so the reveal has to reopen it */
+    mvq_n = 0;
+    mv_reveal_function(&mv, "0x2100");
+    CHECK(mvq_n == 1 && strcmp(mvq[0].method, "map_path") == 0 && strstr(mvq[0].params, "0x2100"));
+    mv_reply(&mv, 0,
+             "{\"id\":\"s:com/A::go@0x2100\",\"path\":[{\"id\":\"d:.\",\"index\":0},{\"id\":\"d:com\",\"index\":0},"
+             "{\"id\":\"f:com/A\",\"index\":0},{\"id\":\"s:com/A::go@0x2100\",\"index\":1}]}");
+    mv_poll(&mv, 2000);
+    i = mvq_last("map_children");
+    CHECK(i >= 0 && strstr(mvq[i].params, "d:com"));
+    mv_reply(&mv, i,
+             "{\"id\":\"d:com\",\"kind\":\"dir\",\"name\":\"com\",\"total\":2,\"offset\":0,\"children\":["
+             "{\"id\":\"f:com/A\",\"kind\":\"file\",\"name\":\"A\",\"path\":\"com/A\",\"children\":2},"
+             "{\"id\":\"f:com/B\",\"kind\":\"file\",\"name\":\"B\",\"path\":\"com/B\"}]}");
+    mv_poll(&mv, 2001);
+    i = mvq_last("map_children");
+    CHECK(i >= 0 && strstr(mvq[i].params, "f:com/A"));
+    mv_reply(&mv, i,
+             "{\"id\":\"f:com/A\",\"kind\":\"file\",\"name\":\"A\",\"total\":2,\"offset\":0,\"children\":["
+             "{\"id\":\"s:com/A::f@0x2000\",\"kind\":\"function\",\"name\":\"f\",\"address\":\"0x2000\"},"
+             "{\"id\":\"s:com/A::go@0x2100\",\"kind\":\"function\",\"name\":\"go\",\"address\":\"0x2100\"}]}");
+    mv_poll(&mv, 2002);
+    CHECK(!mv.reveal.active && mv.scroll_row >= 0 && strcmp(mv.rows[mv.scroll_row].id, "s:com/A::go@0x2100") == 0);
+    i = mvq_last("map_node");
+    CHECK(i >= 0 && strstr(mvq[i].params, "go@0x2100"));
+    mv_reply(&mv, i,
+             "{\"id\":\"s:com/A::go@0x2100\",\"kind\":\"function\",\"name\":\"go\",\"path\":\"com/A::go\",\"address\":\"0x2100\","
+             "\"size\":64,\"parent\":\"f:com/A\",\"summary\":\"Runs the thing.\",\"summary_model\":\"qwen\",\"flags\":[\"unverified\"],"
+             "\"callers\":[{\"id\":\"s:x\",\"name\":\"x\",\"address\":\"0x10\"}],\"callees\":[{\"id\":\"s:y\",\"name\":\"y\","
+             "\"address\":\"0x20\",\"library\":true}],\"caller_total\":1,\"callee_total\":1}");
+    CHECK(mv.detail.valid && strcmp(mv.detail.summary, "Runs the thing.") == 0 && mv.detail.row.unverified);
+    CHECK(mv.detail.ncallers == 1 && mv.detail.ncallees == 1 && mv.detail.callees[0].library);
+
+    /* an answer for a node that is no longer selected is dropped */
+    mvq_n = 0;
+    mv_select(&mv, "d:com");
+    mv_select(&mv, "d:y2");
+    mv_reply(&mv, 0, "{\"id\":\"d:com\",\"kind\":\"dir\",\"name\":\"com\",\"path\":\"com\"}");
+    CHECK(strcmp(mv.detail.row.id, "s:com/A::go@0x2100") == 0);
+    mv_reply(&mv, 1, "{\"id\":\"d:y2\",\"kind\":\"dir\",\"name\":\"y2\",\"path\":\"y2\"}");
+    CHECK(strcmp(mv.detail.row.id, "d:y2") == 0);
+
+    /* search waits for the typing to stop, and only the newest answer counts */
+    mvq_n = 0;
+    snprintf(mv.search, sizeof mv.search, "ht");
+    mv_poll(&mv, 5000);
+    snprintf(mv.search, sizeof mv.search, "http");
+    mv_poll(&mv, 5100);
+    CHECK(mvq_last("map_find") < 0);
+    mv_poll(&mv, 5500);
+    CHECK(mvq_last("map_find") >= 0 && strstr(mvq[mvq_last("map_find")].params, "\"http\""));
+    mv_reply(&mv, mvq_last("map_find"), "{\"query\":\"http\",\"total\":2,\"offset\":0,\"results\":["
+             "{\"id\":\"f:okhttp/Http\",\"kind\":\"file\",\"name\":\"Http\",\"path\":\"okhttp/Http\"},"
+             "{\"id\":\"s:a@0x5\",\"kind\":\"function\",\"name\":\"http_get\",\"address\":\"0x5\"}]}");
+    CHECK(mv.nhits == 2 && mv.hits_total == 2 && mv.hits[1].kind == MVK_FUNC);
+    snprintf(mv.search, sizeof mv.search, "%s", "");
+    mv_poll(&mv, 6000);
+    CHECK(mv.nhits == 0);
+
+    /* the summary window: the estimate follows the options, a late answer never shows as current */
+    mv_poll(&mv, 6900);                                    /* (the estimate asked for when the map loaded is never answered here) */
+    mv.plan.inflight = 0;
+    mvq_n = 0;
+    mv_opts_changed(&mv);
+    mv_poll(&mv, 7000);                                    /* debounce not over yet */
+    CHECK(mvq_last("map_plan") < 0);
+    mv_poll(&mv, 7500);
+    i = mvq_last("map_plan");
+    CHECK(i >= 0 && strstr(mvq[i].params, "exclude_libraries") && strstr(mvq[i].params, "\"symbols\"") &&
+          strstr(mvq[i].params, "\"project\"") && strstr(mvq[i].params, "\"limit\":100"));
+    mv.opts.limit = 0;
+    mv_opts_changed(&mv);                                  /* changed while the first one was in flight */
+    mv_reply(&mv, i, "{\"to_write\":50,\"counts\":{\"symbol\":40,\"class\":8,\"dir\":1,\"project\":1},\"up_to_date\":3,\"estimate_seconds\":125}");
+    CHECK(!mv.plan.valid && mv.plan.to_write == 50);
+    mv_poll(&mv, 8000);
+    i = mvq_last("map_plan");
+    CHECK(i >= 0 && !strstr(mvq[i].params, "\"limit\""));
+    mv_reply(&mv, i, "{\"to_write\":9000,\"counts\":{\"symbol\":8000},\"up_to_date\":0,\"estimate_seconds\":40000,"
+                     "\"groups\":[{\"name\":\"io/bidmachine\",\"count\":1937},{\"name\":\"y2\",\"count\":739}],\"group_count\":9,"
+                     "\"generated_skipped\":1435,\"retries\":128}");
+    CHECK(mv.plan.valid && mv.plan.to_write == 9000 && mv.plan.symbols == 8000);
+    CHECK(mv.plan.ngroups == 2 && strcmp(mv.plan.group[0].name, "io/bidmachine") == 0 && mv.plan.group[0].count == 1937);
+    CHECK(mv.plan.group[1].count == 739 && mv.plan.group_count == 9 && mv.plan.generated == 1435 && mv.plan.retries == 128);
+
+    /* "selected item" scope uses the selection (a function means its class) and needs one */
+    mv.opts.scope = MV_SCOPE_SELECTED;
+    mv.detail.valid = 0;
+    CHECK(!mv_can_start(&mv));
+    mv.detail.valid = 1;
+    mv.detail.row.kind = MVK_FUNC;
+    snprintf(mv.detail.parent, sizeof mv.detail.parent, "f:com/A");
+    mv_scope_label(&mv, buf, sizeof buf);
+    CHECK(strcmp(buf, "com/A") == 0 && mv_can_start(&mv));
+    {
+        cJSON *p = mv_plan_params(&mv);
+        CHECK(strcmp(cJSON_GetObjectItem(p, "scope")->valuestring, "com/A") == 0 && !cJSON_GetObjectItem(p, "exclude_libraries"));
+        cJSON_Delete(p);
+    }
+    mv.opts.scope = MV_SCOPE_APP;
+
+    /* starting: model and server come from the settings; progress is polled once a second until it ends */
+    memset(&llm, 0, sizeof llm);
+    snprintf(llm.host, sizeof llm.host, "127.0.0.1");
+    llm.port = 1234;
+    snprintf(llm.path, sizeof llm.path, "/v1/chat/completions");
+    snprintf(llm.model, sizeof llm.model, "qwen3.5-9b");
+    mvq_n = 0;
+    mv_start_summaries(&mv, &llm);
+    i = mvq_last("map_summarize");
+    CHECK(i >= 0 && strstr(mvq[i].params, "http://127.0.0.1:1234/v1") && strstr(mvq[i].params, "qwen3.5-9b"));
+    CHECK(mv.job.running && !mv_can_start(&mv));
+    mv_reply(&mv, i, "{\"state\":\"running\",\"total\":100,\"done\":0,\"failed\":0,\"skipped\":0,\"unverified\":0,\"eta\":null,\"elapsed\":0}");
+    CHECK(mv.job.running && mv.job.eta < 0 && mv.job.total == 100);
+    mv_poll(&mv, 9000);
+    mv_poll(&mv, 9200);
+    CHECK(mvq_last("map_job") >= 0);
+    {
+        int before = mvq_n;
+        mv_poll(&mv, 9300);                                /* one in flight: no second poll */
+        CHECK(mvq_n == before);
+    }
+    mv_reply(&mv, mvq_last("map_job"), "{\"state\":\"running\",\"total\":100,\"done\":40,\"failed\":1,\"skipped\":2,\"unverified\":3,"
+             "\"eta\":3661,\"elapsed\":90,\"current\":\"symbol com/A::go\"}");
+    CHECK(mv.job.done == 40 && mv.job.eta == 3661 && strcmp(mv.job.current, "symbol com/A::go") == 0);
+    mvq_n = 0;
+    mv_poll(&mv, 10500);
+    mv_reply(&mv, mvq_last("map_job"), "{\"state\":\"done\",\"total\":100,\"done\":97,\"failed\":3,\"skipped\":0,\"unverified\":4,\"elapsed\":200,"
+             "\"message\":\"97 written\"}");
+    CHECK(!mv.job.running && strcmp(mv.job.state, "done") == 0 && mv.refresh_after_job);
+    mvq_n = 0;
+    mv_poll(&mv, 10600);                                   /* a finished run refreshes what is on screen */
+    CHECK(mvq_last("map_status") >= 0 && mvq_last("map_children") >= 0 && mvq_last("map_node") >= 0);
+
+    /* export hands the page to the app */
+    mvq_n = 0;
+    mv_export(&mv);
+    mv_reply(&mv, mvq_last("map_export"), "{\"dir\":\"C:\\\\maps\\\\app\",\"files\":{\"map.html\":{\"path\":\"C:\\\\maps\\\\app\\\\map.html\",\"bytes\":9}}}");
+    CHECK(mv_take_open_path(&mv, buf, sizeof buf) && strcmp(buf, "C:\\maps\\app\\map.html") == 0);
+    CHECK(!mv_take_open_path(&mv, buf, sizeof buf));
+
+    /* the line above the decompiled code: only the newest function's answer counts; a function not in the map has none */
+    mvq_n = 0;
+    mv_function_selected(&mv, "0x401000");
+    mv_function_selected(&mv, "0x2100");
+    mv_reply(&mv, 0, "{\"id\":\"s:main@0x401000\",\"summary\":\"Old.\"}");
+    CHECK(mv.code_summary[0] == '\0');
+    mv_reply(&mv, 1, "{\"id\":\"s:com/A::go@0x2100\",\"summary\":\"Runs the thing.\",\"flags\":[\"stale\"]}");
+    CHECK(strcmp(mv.code_summary, "Runs the thing.") == 0 && mv.code_stale && mv.code_in_map);
+    mv_function_selected(&mv, "0xdead");
+    mv_fail(&mv, mvq_n - 1, -32001, "no function");
+    CHECK(!mv.code_in_map && mv.code_summary[0] == '\0');
+
+    /* a different program: everything resets and old answers are ignored */
+    mvq_n = 0;
+    mv_toggle(&mv, 1);
+    mv_set_active(&mv, 0);
+    mv_set_active(&mv, 1);
+    CHECK(mv.nrows == 0 && mv.state == MV_UNKNOWN);
+    mv_reply(&mv, 0, "{\"id\":\"d:com\",\"kind\":\"dir\",\"name\":\"com\",\"total\":1,\"offset\":0,\"children\":["
+                     "{\"id\":\"f:com/A\",\"kind\":\"file\",\"name\":\"A\"}]}");
+    CHECK(mv.nrows == 0);
+
+    /* nothing saved: wait for the user to build; building polls the status until it is ready */
+    mvq_n = 0;
+    mv_poll(&mv, 20000);
+    mv_reply(&mv, mvq_last("map_status"), "{\"state\":\"idle\",\"saved\":false}");
+    CHECK(mv.state == MV_IDLE && mvq_last("map_build") < 0);
+    mv_build(&mv, 0);
+    CHECK(mv.state == MV_BUILDING);
+    mv_reply(&mv, mvq_last("map_build"), "{\"state\":\"building\",\"progress\":{\"done\":10,\"total\":100}}");
+    mvq_n = 0;
+    mv_poll(&mv, 20200);
+    CHECK(mvq_last("map_status") < 0);
+    mv_poll(&mv, 21000);
+    mv_reply(&mv, mvq_last("map_status"), "{\"state\":\"building\",\"progress\":{\"done\":50,\"total\":100}}");
+    CHECK(mv.progress_done == 50);
+    mv_poll(&mv, 22000);
+    mv_reply(&mv, mvq_last("map_status"), MV_READY_STATUS);
+    CHECK(mv.state == MV_READY && mvq_last("map_children") >= 0);
+    mv_free(&mv);
+}
+
 int main(void)
 {
     test_textview();
@@ -1269,6 +1616,7 @@ int main(void)
     test_bookmarks();
     test_llm_proc();
     test_palette();
+    test_mapview();
     printf(failures ? "%d FAILURES\n" : "unit: all passed\n", failures);
     return failures ? 1 : 0;
 }

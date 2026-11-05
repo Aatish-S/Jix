@@ -84,6 +84,21 @@ PROGRAM_METHODS = (
     "set_signature",
     "retype_variable",
     "create_struct",
+    # the code map (map_methods.py)
+    "map_build",
+    "map_status",
+    "map_overview",
+    "map_children",
+    "map_node",
+    "map_find",
+    "map_plan",
+    "map_summarize",
+    "map_job",
+    "map_stop",
+    "map_pin",
+    "map_export",
+    "map_scopes",
+    "map_path",
 )
 
 # The deeper-analysis tools. The in-app agent calls them through "tool_call", which validates the arguments and renders the
@@ -94,6 +109,7 @@ TEXT_TOOLS = (
     "decode_ioctl", "find_ioctls", "find_function_tables",
     # plain read-only tools the Analyze menu shows as text
     "read_bytes", "list_imports", "search_strings",
+    "build_code_map", "code_map_overview", "code_map_find", "code_map_explain",
 )
 
 def decode_ioctl(params: dict) -> dict:

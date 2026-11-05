@@ -581,7 +581,110 @@ def r_create_struct(r: dict) -> str:
 
 # ---- the catalog -------------------------------------------------------------------------------------------------
 
-FN = "function address (0x...), or its name: Class::method for a method; if two functions share a name, use the address"
+# ---- the code map ------------------------------------------------------------------------------------------------
+
+
+def _map_line(row: dict) -> str:
+    name = clean(row.get("name"), 80)
+    if row.get("kind") == "import":
+        head = f"imported {name} (from {clean(row.get('path', '').split('/', 1)[-1], 80)})"
+    elif row.get("address"):
+        head = f"{row['address']} {clean(row.get('path'), 100)}::{name} ({row.get('size', 0)} bytes)"
+    elif row.get("kind") == "dir":
+        head = f"folder {clean(row.get('path'), 120)}/ ({row.get('children', 0)} items)"
+    else:
+        kind = "class" if row.get("kind") == "file" else row.get("kind", "item")   # a map "file" is a class or group
+        head = f"{kind} {clean(row.get('path'), 120)} ({row.get('children', 0)} functions)"
+    if row.get("role"):
+        head += f" [{clean(row['role'], 60)}]"
+    if row.get("summary"):
+        flags = f" ({' and '.join(row['flags'])})" if row.get("flags") else ""
+        head += f": {clean(row['summary'], 200)}{flags}"
+    return head
+
+
+def r_map_status(r: dict) -> str:
+    state = r.get("state")
+    if state == "building":
+        p = r.get("progress", {})
+        return f"The code map is being built: {p.get('done', 0)} of about {p.get('total', '?')} functions so far. Ask again in a moment."
+    if state == "error":
+        return f"The code map could not be built: {clean(r.get('error'), 300)}"
+    if state != "ready":
+        return "The code map has not been built yet; call build_code_map."
+    st = r.get("stats", {})
+    out = [f"Code map ready{' (loaded from the saved copy)' if r.get('from_cache') else ''}: {st.get('symbols')} functions in "
+           f"{st.get('files')} classes or groups, {st.get('edges', {}).get('calls')} calls, {st.get('imports')} imported functions.",
+           f"Summaries: {r.get('summaries', 0)} written, {r.get('to_write', 0)} still to write (of {r.get('targets', 0)} worth writing)."]
+    if r.get("stale_names"):
+        out.append("Function names were edited after the map was built; build_code_map with force=true refreshes it.")
+    return "\n".join(out)
+
+
+def r_map_overview(r: dict) -> str:
+    prog, st, cov = r.get("program", {}), r.get("stats", {}), r.get("coverage", {})
+    out = [f"{clean(prog.get('name'), 80)} ({clean(prog.get('format'), 40)}, {clean(prog.get('language'), 40)}): "
+           f"{st.get('symbols')} functions in {st.get('files')} classes or groups, {st.get('edges', {}).get('calls')} calls."]
+    if r.get("overview"):
+        out.append("Overview: " + clean(r["overview"], 700))
+    folders = r.get("folders", [])
+    if folders:
+        out.append("Top-level folders, largest first:")
+        for f in folders[:25]:
+            line = f"  {clean(f.get('path'), 80)}/ ({f.get('functions', 0)} functions)"
+            if f.get("summary"):
+                line += ": " + clean(f["summary"], 160)
+            out.append(line)
+        if r.get("folders_total", 0) > min(len(folders), 25):
+            out.append(f"  ... {r['folders_total'] - min(len(folders), 25)} more; use code_map_find kind=folder to search")
+    if r.get("imports", {}).get("functions"):
+        out.append(f"Imported library functions it uses: {r['imports']['functions']} in {r['imports']['groups']} groups "
+                   "(listed under imports/ in the map).")
+    busiest = r.get("most_called_into", [])
+    if busiest:
+        out.append("Called into by the most other classes (the shared building blocks):")
+        out += [f"  {clean(b.get('path'), 100)} (from {b.get('called_from_other_files')} classes)"
+                + (": " + clean(b["summary"], 140) if b.get("summary") else "") for b in busiest]
+    if r.get("behaviour"):
+        out.append("What functions do, by the library calls they make: " + ", ".join(f"{k} {v}" for k, v in r["behaviour"].items()))
+    out.append(f"Summaries written: {cov.get('summaries', 0)}; still to write: {cov.get('to_write', 0)}.")
+    if r.get("stale_names"):
+        out.append("Names were edited after the map was built; build_code_map with force=true refreshes it.")
+    return "\n".join(out)
+
+
+def r_map_find(r: dict) -> str:
+    rows = r.get("results", [])
+    if not rows:
+        return f"Nothing in the code map matches {clean(r.get('query'), 80)!r}."
+    out = [f"{r.get('total')} match{'es' if r.get('total') != 1 else ''} for {clean(r.get('query'), 80)!r}:"]
+    out += [_map_line(row) for row in rows]
+    return "\n".join(out) + "\n" + page_hint(r.get("offset", 0), len(rows), r.get("total", 0))
+
+
+def r_map_explain(r: dict) -> str:
+    out = [_map_line(r)]
+    if r.get("summary_model"):
+        out.append(f"(summary written by {clean(r['summary_model'], 60)})")
+    if r.get("kind") == "function":
+        for label, key in (("Calls", "callees"), ("Called by", "callers")):
+            rows, total = r.get(key, []), r.get(key[:-1] + "_total", 0)
+            out.append(f"{label} ({total}):" if rows else f"{label}: nothing in the map")
+            out += ["  " + _map_line(row) for row in rows]
+            if total > len(rows):
+                out.append(f"  ... {total - len(rows)} more")
+    else:
+        rows, total = r.get("children", []), r.get("children_total", 0)
+        out.append(f"Contains {total}:")
+        out += ["  " + _map_line(row) for row in rows]
+        if total > len(rows):
+            out.append(f"  ... {total - len(rows)} more; use code_map_find to search")
+        if r.get("called_from_other_files"):
+            out.append(f"Called from {r['called_from_other_files']} other classes.")
+    return "\n".join(out)
+
+
+FN = "function address (0x..., or its name: Class::method for a method; if two functions share a name, use the address"
 
 
 def _limit(default: int = 40, hi: int = 100) -> Param:
@@ -938,6 +1041,28 @@ def build_tools() -> list[Tool]:
           [P("function", "string", FN, required=True, max_len=128), P("old_name", "string", "current name", required=True, max_len=128),
            P("new_name", "string", "letters, digits and underscores", required=True, max_len=128)],
           EDIT_ALL, "rename_variable", r_rename_variable, "Rename a variable"),
+        t("build_code_map",
+          "Build the code map of the open program (or load the saved copy): its classes, functions, who calls whom, and summaries "
+          "where they have been written. Big programs take a minute or two; call again to see progress. Needed once before the "
+          "other code_map tools.",
+          [P("force", "boolean", "true: rebuild even if a saved map exists (after renaming functions)")],
+          READ, "map_build", r_map_status, "Build code map"),
+        t("code_map_overview",
+          "A one-screen picture of the open program from its code map: size, the main folders/packages with what each does, "
+          "the classes everything else calls into, and what the functions do (network, crypto, file ...). Start here to get oriented.",
+          [], READ, "map_overview", r_map_overview, "Code map overview"),
+        t("code_map_find",
+          "Search the code map by name (functions, classes, folders); also matches words in written summaries. Returns address, "
+          "size, what the function does when a summary exists, and any library behaviour it has.",
+          [P("query", "string", "part of a name, path or summary", required=True, max_len=120),
+           P("kind", "string", "function, class, folder or any (default)", enum=("any", "function", "class", "folder")),
+           _limit(25, 100), _offset()],
+          READ, "map_find", r_map_find, "Search the code map"),
+        t("code_map_explain",
+          "Explain one function, class or folder from the code map: what it does (summary), and for a function who calls it and what "
+          "it calls, each with their summaries; for a class or folder what it contains.",
+          [P("function", "string", FN + "; or a class or folder path from the map, like com/acme/util/Net", required=True, max_len=200)],
+          READ, "map_node", r_map_explain, "Explain a map item"),
     ]
 
 

@@ -23,6 +23,7 @@ from typing import Any
 from . import protocol as P
 from .naming import needs_name
 from .ghidra_analysis import AnalysisMixin
+from .map_methods import MapMixin
 
 log = logging.getLogger("bridge.ghidra")
 
@@ -44,7 +45,7 @@ EDIT_SOURCES = ("user", "agent", "agent-auto")
 UNNAMED_RE = re.compile(r"^(FUN_|SUB_|sub_|thunk_FUN_|thunk_SUB_|LAB_)")
 
 
-class GhidraBackend(AnalysisMixin):
+class GhidraBackend(AnalysisMixin, MapMixin):
     def __init__(self, program: Any, cache_size: int = 256):
         # Imports valid only once the JVM is running.
         from ghidra.app.decompiler import DecompInterface, DecompileOptions
@@ -69,6 +70,7 @@ class GhidraBackend(AnalysisMixin):
         self._function_index: list[dict] | None = None
         self._imports: list[tuple] | None = None  # (library, name, symbol), sorted; imports never change
         self._init_analysis()
+        self._init_map()
 
         self._ifc = DecompInterface()
         opts = DecompileOptions()
@@ -82,6 +84,7 @@ class GhidraBackend(AnalysisMixin):
     # -- lifecycle -----------------------------------------------------------
 
     def close(self) -> None:
+        self._map_close()
         with self._lock:
             self._ifc.dispose()
 
@@ -109,6 +112,7 @@ class GhidraBackend(AnalysisMixin):
             "rename_variable": self.rename_variable,
             "set_comment": self.set_comment,
             **self.analysis_methods(),
+            **self.map_methods(),
         }
 
     # -- RPC methods ---------------------------------------------------------

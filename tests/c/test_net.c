@@ -270,11 +270,167 @@ static int run_probe(int port, const char *kind)
     return failures;
 }
 
+/* ---- the code map panel against the real bridge (a fake program behind it) and a fake model server ---- */
+
+#include "mapview.h"
+
+static void map_step(BridgeClient *b, MapView *mv)
+{
+    BrEvent ev;
+    while (bridge_poll(b, &ev)) {
+        if (ev.type == BR_EV_RESPONSE && ev.kind == BR_REQ_MAP) mv_on_response(mv, ev.tag, &ev.resp);
+        if (ev.type == BR_EV_RESPONSE) bridge_event_free(&ev);
+    }
+    mv_poll(mv, nb_now_ms());
+}
+
+#define MAP_WAIT(cond, ms)                                                       \
+    do {                                                                         \
+        uint64_t t0_ = nb_now_ms();                                              \
+        while (!(cond) && nb_now_ms() - t0_ < (uint64_t)(ms)) {                  \
+            map_step(&b, &mv);                                                   \
+            sleep_ms(5);                                                         \
+        }                                                                        \
+    } while (0)
+
+static int map_row(const MapView *mv, const char *id)
+{
+    int i;
+    for (i = 0; i < mv->nrows; i++)
+        if (mv->rows[i].kind != MVK_MORE && strcmp(mv->rows[i].id, id) == 0) return i;
+    return -1;
+}
+
+static int run_map(int port, int llm_port)
+{
+    BridgeClient b;
+    MapView mv;
+    LlmConfig llm;
+    FILE *f;
+    int i, row;
+    char path[520];
+
+    bridge_init(&b, "127.0.0.1", port);
+    mv_init(&mv);
+    mv_attach_bridge(&mv, &b);
+    MAP_WAIT(bridge_is_connected(&b), 5000);
+    CHECK(bridge_is_connected(&b));
+    mv_set_active(&mv, 1);
+
+    /* nothing saved yet: the panel waits for the user */
+    MAP_WAIT(mv.state != MV_UNKNOWN, 5000);
+    CHECK(mv.state == MV_IDLE && !mv.saved);
+
+    /* build, and the tree loads itself */
+    mv_build(&mv, 0);
+    MAP_WAIT(mv.state == MV_READY && mv.nrows > 1, 20000);
+    CHECK(mv.state == MV_READY && mv.functions == 7 && mv.classes == 5);
+    CHECK(mv.nrows > 1 && strcmp(mv.rows[0].id, "d:.") == 0 && mv.rows[0].expanded);
+    row = map_row(&mv, "d:com");
+    CHECK(row >= 0);
+    if (row >= 0) {
+        int before = mv.nrows;
+        mv_toggle(&mv, row);
+        MAP_WAIT(mv.nrows > before, 5000);
+        CHECK(mv.nrows > before && map_row(&mv, "d:com/acme") >= 0);
+    }
+
+    /* "show in map": the path comes from the bridge and the tree opens one folder at a time */
+    mv_reveal_function(&mv, "0x2100");
+    MAP_WAIT(!mv.reveal.active && mv.detail.valid && strcmp(mv.detail.row.addr, "0x2100") == 0, 10000);
+    CHECK(mv.detail.valid && mv.detail.row.kind == MVK_FUNC && strcmp(mv.detail.row.name, "parse") == 0);
+    CHECK(mv.detail.ncallers >= 1 && mv.detail.ncallees >= 1);
+    row = map_row(&mv, mv.detail.row.id);
+    CHECK(row >= 0 && mv.scroll_row == row);
+    CHECK(row >= 0 && mv.rows[row].depth == 5);
+
+    /* following a call: the callee is shown too */
+    mv_reveal(&mv, mv.detail.callees[0].id);
+    MAP_WAIT(!mv.reveal.active && strcmp(mv.detail.row.id, mv.detail.callees[0].id) == 0, 5000);
+
+    /* search */
+    snprintf(mv.search, sizeof mv.search, "pars");
+    MAP_WAIT(mv.nhits > 0, 5000);
+    CHECK(mv.nhits >= 1 && strcmp(mv.hits[0].name, "parse") == 0);
+    mv.search[0] = '\0';
+    map_step(&b, &mv);
+
+    /* the estimate follows the options */
+    mv.opts.scope = MV_SCOPE_ALL;
+    mv.opts.kinds = MV_K_FUNCS;
+    mv.opts.limit = 0;
+    mv_opts_changed(&mv);
+    MAP_WAIT(mv.plan.valid, 5000);
+    CHECK(mv.plan.valid && mv.plan.symbols >= 4 && mv.plan.estimate_s > 0);
+    mv.opts.scope = MV_SCOPE_APP;
+    mv_opts_changed(&mv);
+    MAP_WAIT(mv.plan.valid, 5000);
+    CHECK(mv.plan.valid && mv.plan.symbols >= 4);
+
+    /* write summaries with the fake model, using the same settings the Settings window holds */
+    memset(&llm, 0, sizeof llm);
+    snprintf(llm.host, sizeof llm.host, "127.0.0.1");
+    llm.port = llm_port;
+    snprintf(llm.path, sizeof llm.path, "/v1/chat/completions");
+    snprintf(llm.model, sizeof llm.model, "fake-9b");
+    mv.opts.kinds = MV_K_FUNCS;
+    mv_opts_changed(&mv);
+    mv_start_summaries(&mv, &llm);
+    CHECK(mv.job.running);
+    MAP_WAIT(!mv.job.running && strcmp(mv.job.state, "done") == 0, 30000);
+    CHECK(strcmp(mv.job.state, "done") == 0 && mv.job.done >= 4 && mv.job.failed == 0);
+    MAP_WAIT(mv.summaries > 0, 5000);
+    CHECK(mv.summaries >= mv.job.done);
+
+    /* what is on screen picks the new summaries up by itself */
+    MAP_WAIT(mv.detail.valid && mv.detail.summary[0], 5000);
+    CHECK(strstr(mv.detail.summary, "Does something useful") != NULL);
+
+    /* the line above the code */
+    mv_function_selected(&mv, "0x2100");
+    MAP_WAIT(mv.code_in_map && mv.code_summary[0], 5000);
+    CHECK(mv.code_in_map && strstr(mv.code_summary, "Does something useful"));
+    mv_function_selected(&mv, "0x77777777");           /* not in the map: no line, and no error to show */
+    map_step(&b, &mv);
+    MAP_WAIT(!mv.code_in_map && mv.code_summary[0] == '\0', 2000);
+    CHECK(!mv.code_in_map);
+
+    /* save a summary as a note */
+    mv_select(&mv, "s:com/acme/util/Net::parse@0x2100");
+    MAP_WAIT(mv.detail.valid && strcmp(mv.detail.row.addr, "0x2100") == 0 && mv.detail.summary[0], 5000);
+    mv.msg[0] = '\0';
+    mv_pin(&mv);
+    MAP_WAIT(strstr(mv.msg, "Saved") != NULL, 5000);
+    CHECK(strstr(mv.msg, "Saved") != NULL);
+
+    /* export hands back the page to open */
+    mv_export(&mv);
+    MAP_WAIT(mv.open_ready, 10000);
+    CHECK(mv_take_open_path(&mv, path, sizeof path));
+    f = fopen(path, "rb");
+    CHECK(f != NULL && strlen(path) > 8 && strcmp(path + strlen(path) - 8, "map.html") == 0);
+    if (f) fclose(f);
+
+    /* a rerun has nothing left to write, and Stop is harmless */
+    mv.opts.force = 0;
+    mv_opts_changed(&mv);
+    MAP_WAIT(mv.plan.valid, 5000);
+    CHECK(mv.plan.valid && mv.plan.symbols == 0);
+    mv_stop(&mv);
+    map_step(&b, &mv);
+
+    /* the bridge going away must not hang or crash the view */
+    for (i = 0; i < 3; i++) map_step(&b, &mv);
+    mv_free(&mv);
+    bridge_shutdown(&b);
+    return failures;
+}
+
 int main(int argc, char **argv)
 {
     int rc;
     if (argc < 3) {
-        fprintf(stderr, "usage: test_net bridge|dead|llm|probe PORT [scenario]\n");
+        fprintf(stderr, "usage: test_net bridge|dead|llm|probe|map PORT [scenario]\n");
         return 2;
     }
     nb_net_init();
@@ -284,6 +440,8 @@ int main(int argc, char **argv)
         rc = run_keepalive(atoi(argv[2]), argc > 3 && strcmp(argv[3], "off") != 0);
     else if (strcmp(argv[1], "dead") == 0)
         rc = run_dead(atoi(argv[2]));
+    else if (strcmp(argv[1], "map") == 0)
+        rc = run_map(atoi(argv[2]), argc > 3 ? atoi(argv[3]) : 0);
     else if (strcmp(argv[1], "probe") == 0)
         rc = run_probe(atoi(argv[2]), argc > 3 ? argv[3] : "ollama");
     else
