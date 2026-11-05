@@ -84,6 +84,10 @@ def inject_experience(payload, config):
     return [r["id"] for r in results]
 
 
+MAX_BODY = 64 * 1024 * 1024  # a chat request with a long history; anything bigger is refused unread
+LOCAL_HOSTS = ("127.0.0.1", "localhost", "::1")
+
+
 def make_handler(config):
     class Handler(BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -92,11 +96,36 @@ def make_handler(config):
             if config.verbose:
                 sys.stderr.write("[proxy] " + (fmt % args) + "\n")
 
+        def _guard(self):
+            """Only programs on this machine may use the proxy. A Host name that is not the loopback one is a DNS-rebinding
+            attempt; a POST that is not JSON is what a web page can send without asking the browser's permission first."""
+            host = (self.headers.get("Host") or "").rsplit(":", 1)[0].strip("[]").lower()
+            if host not in LOCAL_HOSTS:
+                self.close_connection = True
+                self._fail(403, "this proxy answers only on 127.0.0.1")
+                return False
+            if self.command == "POST" and "json" not in (self.headers.get("Content-Type") or "").lower():
+                self.close_connection = True
+                self._fail(415, "send the request as application/json")
+                return False
+            return True
+
         def do_GET(self):
-            self._forward(b"")
+            if self._guard():
+                self._forward(b"")
 
         def do_POST(self):
-            self._forward(self.rfile.read(int(self.headers.get("Content-Length") or 0)))
+            if not self._guard():
+                return
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = -1
+            if length < 0 or length > MAX_BODY:  # rfile.read(-1) would wait for the client to close the connection
+                self.close_connection = True
+                self._fail(413, "request too large, or a bad Content-Length")
+                return
+            self._forward(self.rfile.read(length))
 
         def _fail(self, status, text):
             body = json.dumps({"error": {"message": text}}).encode()

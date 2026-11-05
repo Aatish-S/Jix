@@ -3,6 +3,10 @@
 """
 Sandbox Runner for jix Architecture - Short-Term Reflection & Correction Loop
 
+WARNING: despite the name this is NOT a security sandbox. It runs the script with the same Python and the same rights
+as the caller (no isolation of files, network or processes). Only ever feed it code you wrote or reviewed, and do not
+expose execute_sandbox to a client you do not trust. Nothing in Jix calls this module yet.
+
 This module provides an asynchronous execution sandbox that routes PyGhidra scripts
 and C snippets to a safe execution environment, captures stdout/stderr/exit codes,
 and implements error routing with re-prompting.
@@ -93,19 +97,23 @@ class SandboxRunner:
         try:
             # Create temporary file for the script (if not already a file)
             temp_script_path = None
+            created_path = None  # the temporary file's path, so it can be deleted afterwards
             
             if not os.path.exists(script_path):
                 # Create a temporary Python file with the script content
+                os.makedirs(self.data_dir, exist_ok=True)
                 temp_script_path = tempfile.NamedTemporaryFile(
-                    mode='w', suffix='.py', dir=self.data_dir, delete=False
+                    mode='w', suffix='.py', dir=self.data_dir, delete=False, encoding='utf-8'
                 )
+                created_path = temp_script_path.name
                 
                 try:
-                    temp_script_path.write(f"import json\n")
+                    temp_script_path.write("import json\n")
                     
                     # Add parameter handling
-                    if param_json:
-                        temp_script_path.write(f"# Parameters:\n{param_json}\n\n")
+                    # The script reads its parameters from PARAMS. (A bare JSON line would be an unused expression, and
+                    # true/false/null would not even parse as Python.)
+                    temp_script_path.write(f"PARAMS = json.loads({json.dumps(param_json or '{}')})\n\n")
                     
                     # Read the script content (if it's a string, assume it's code)
                     if isinstance(script_path, str) and not os.path.exists(script_path):
@@ -120,6 +128,11 @@ class SandboxRunner:
                     temp_script_path.flush()
                     temp_script_path.close()
                 except Exception as e:
+                    try:
+                        temp_script_path.close()
+                        os.unlink(created_path)
+                    except OSError:
+                        pass
                     return ExecutionResult(
                         success=False,
                         stdout="",
@@ -137,7 +150,7 @@ class SandboxRunner:
             
             process = await asyncio.create_subprocess_exec(
                 sys.executable,
-                temp_script_path,
+                created_path or temp_script_path,
                 stdout=asyncio.subprocess.PIPE,
                 stderr=asyncio.subprocess.PIPE
             )
@@ -180,10 +193,10 @@ class SandboxRunner:
             
             finally:
                 # Clean up temporary file if created
-                if temp_script_path and not os.path.exists(script_path):
+                if created_path:
                     try:
-                        os.unlink(temp_script_path)
-                    except:
+                        os.unlink(created_path)
+                    except OSError:
                         pass
             
             return result
@@ -226,17 +239,17 @@ class SandboxRunner:
             
             if attempt < self.max_retries:
                 wait_time = 1.0 * (2 ** (attempt - 1))  # Exponential backoff
-                print(f"[Sandbox] {error_msg}")
-                print(f"[Sandbox] Retrying in {wait_time:.1f}s...")
+                print(f"[Sandbox] {error_msg}", file=sys.stderr)
+                print(f"[Sandbox] Retrying in {wait_time:.1f}s...", file=sys.stderr)
                 await asyncio.sleep(wait_time)
             else:
                 # Final attempt failed
-                print(f"[Sandbox] All {self.max_retries} attempts failed:")
-                print(f"[Sandbox] {result.stderr}")
+                print(f"[Sandbox] All {self.max_retries} attempts failed:", file=sys.stderr)
+                print(f"[Sandbox] {result.stderr}", file=sys.stderr)
                 
                 # Generate re-prompt for the LLM
                 re_prompt = self._generate_re_prompt(result, params)
-                print(f"[Sandbox] Re-prompt:\n{re_prompt}")
+                print(f"[Sandbox] Re-prompt:\n{re_prompt}", file=sys.stderr)
                 
                 await self._log_failure(result, error_msg)
         
@@ -353,14 +366,13 @@ import json
 
 # Simple test script
 print("Hello from sandbox!")
-print(f"Session ID: {sandbox_runner.session_id}")
 
 # Output JSON for C frontend parsing
-result = {{
+result = {
     "status": "success",
     "message": "Sandbox execution complete",
-    "session_id": "{{'{{' + session_id + '}}'}}"
-}}
+    "params": PARAMS,
+}
 print(json.dumps(result))
             """,
             {"test": True}

@@ -120,6 +120,29 @@ class ProxyTest(unittest.TestCase):
         self.addCleanup(proxy.shutdown)
         return upstream, proxy.server_address[1]
 
+    def raw(self, port, method, path, body=b"", headers=None):
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            conn.request(method, path, body=body, headers=headers or {})
+            response = conn.getresponse()
+            return response.status, response.read()
+        finally:
+            conn.close()
+
+    def test_only_local_json_requests_are_forwarded(self):
+        upstream, port = self.start([TOOL_CALL])
+        post = "/v1/chat/completions"
+        ok = {"Content-Type": "application/json"}
+        # a web page can post text/plain without the browser asking first: refused
+        self.assertEqual(self.raw(port, "POST", post, b"{}", {"Content-Type": "text/plain"})[0], 415)
+        # DNS rebinding: the Host header is not the loopback name
+        self.assertEqual(self.raw(port, "POST", post, b"{}", {**ok, "Host": "evil.example"})[0], 403)
+        self.assertEqual(self.raw(port, "GET", "/v1/models", b"", {"Host": "evil.example"})[0], 403)
+        # a malformed, negative or absurd Content-Length is refused unread (read(-1) would hang until the client closed)
+        for length in ("abc", "-5", str(10 ** 12)):
+            self.assertEqual(self.raw(port, "POST", post, b"{}", {**ok, "Content-Length": length})[0], 413, length)
+        self.assertEqual(len(upstream.received), 0)  # none of it reached the model server
+
     def test_stream_passes_through_unchanged_and_each_turn_is_logged(self):
         answer = sse(delta(content="The function "), delta(content="returns 7."), finish("stop"), b"[DONE]")
         upstream, port = self.start([TOOL_CALL, answer])

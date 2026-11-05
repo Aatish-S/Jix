@@ -135,6 +135,9 @@ typedef enum {
     ACT_ANNOTATE,
     ACT_BOOKMARK,
     ACT_BOOKMARK_TAB,
+    ACT_MAP_TAB,
+    ACT_MAP_SUMMARIES,
+    ACT_MAP_EXPORT,
     ACT_PALETTE,
     ACT_CALLGRAPH,
     ACT_LLM_RESTART,
@@ -1174,6 +1177,15 @@ static void run_extra_action(Action a, int *dialog)
     case ACT_ANNOTATE: ann_toggle(); break;
     case ACT_BOOKMARK: bookmark_current(); break;
     case ACT_BOOKMARK_TAB: g.ws.tab = TAB_BOOKMARKS; break;
+    case ACT_MAP_TAB: g.ws.tab = TAB_MAP; break;
+    case ACT_MAP_SUMMARIES:
+        g.ws.tab = TAB_MAP;
+        g.mv_sum_open = 1;
+        break;
+    case ACT_MAP_EXPORT:
+        g.ws.tab = TAB_MAP;
+        mv_export(&g.mv);
+        break;
     case ACT_PALETTE:
         if (g.pal_open) g.pal_open = 0;
         else pal_open_now();
@@ -3821,6 +3833,9 @@ static const PalItem PAL_ITEMS[] = {
     {"Call graph window", ACT_CALLGRAPH, 1, 1},
     {"Bookmark / remove bookmark (Ctrl+D)", ACT_BOOKMARK, 1, 1},
     {"Show bookmarks", ACT_BOOKMARK_TAB, 0, 0},
+    {"Show the code map", ACT_MAP_TAB, 1, 0},
+    {"Code map: write summaries (AI)...", ACT_MAP_SUMMARIES, 1, 0},
+    {"Code map: export map.html and open it", ACT_MAP_EXPORT, 1, 0},
     {"Open folder...", ACT_OPEN_FOLDER, 0, 0},
     {"Open file...", ACT_OPEN_FILE, 0, 0},
     {"Find in code (Ctrl+F)", ACT_FIND, 0, 0},
