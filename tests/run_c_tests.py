@@ -9,6 +9,7 @@ import socket
 import socketserver
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -22,7 +23,7 @@ from bridge.workspace import ProgramManager  # noqa: E402
 
 BUILD = ROOT / "build" / "test"
 SRC = ROOT / "src"
-SOURCES = ["netio.c", "jsonrpc.c", "mcp.c", "analysis.c", "bridge_client.c", "llm.c", "textview.c", "workspace.c", "settings.c", "probe.c", "highlight.c", "find.c", "bridge_proc.c", "agent.c"]
+SOURCES = ["netio.c", "jsonrpc.c", "mcp.c", "analysis.c", "bridge_client.c", "llm.c", "textview.c", "workspace.c", "settings.c", "probe.c", "highlight.c", "find.c", "bridge_proc.c", "agent.c", "mapview.c"]
 
 REFACTORED = {
     "refactored_code": "```c\nuint32_t compute_checksum(const uint8_t *buf, size_t len)\n{\n    return 0;\n}\n```",
@@ -312,7 +313,10 @@ COUNTER_SCENARIOS = {"compact"}  # the history is rewritten mid-run, so turns ar
 SUMMARY_TEXT = "- Goal: find the header parser.\n- Looked at program info and function 0x1000 (returns 0x5a4d).\n- Nothing renamed yet."
 
 
-def check_agent_history(problems, body, openai, tools=30):
+AGENT_TOOLS = 34  # the 30 analysis and edit tools plus the 4 code map tools (build_code_map, code_map_overview/find/explain)
+
+
+def check_agent_history(problems, body, openai, tools=AGENT_TOOLS):
     if "tools" in body:  # an agent turn is capped so that one runaway reply cannot run for half an hour
         cap = body.get("max_tokens") if openai else (body.get("options") or {}).get("num_predict")
         if cap != 3072:
@@ -374,7 +378,7 @@ class AgentModelHandler(socketserver.StreamRequestHandler):
         openai = "/api/chat" not in request_line
         srv = self.server
         srv.requests.append(body)
-        check_agent_history(srv.problems, body, openai, getattr(srv, "expected_tools", 30))
+        check_agent_history(srv.problems, body, openai, getattr(srv, "expected_tools", AGENT_TOOLS))
         srv.last_tools = [m["content"] for m in body["messages"] if m.get("role") == "tool"]
         script = AGENT_SCRIPTS[srv.scenario]
         if body["messages"][0]["content"].startswith("You compress the history"):
@@ -457,6 +461,29 @@ def free_port():
         return s.getsockname()[1]
 
 
+def run_map_test():
+    """The code map panel against the real bridge server and map service (a fake program) and a fake model server."""
+    sys.path.insert(0, str(ROOT / "tests"))
+    from bridge import map_methods as MM
+    from bridge.map_service import MapService
+    from test_map_binary import CATEGORY, FakeSource
+    from test_summarize import FakeLLM
+
+    with tempfile.TemporaryDirectory() as maps:
+        svc = MapService(FakeSource(), maps, decompile=lambda address: "int f(void)\n{\n    return 1;\n}\n" * 3,
+                         save_note=lambda params: {"saved": True, **params}, categorize=lambda name: CATEGORY.get(name, "other"))
+        holder = MM.MapMixin()
+        holder._map = svc
+        server = BridgeServer(("127.0.0.1", 0), holder.map_methods())
+        llm = FakeLLM(lambda user: "Does something useful.")
+        try:
+            return run(["map", serve(server), llm.server.server_address[1]])
+        finally:
+            svc.close()
+            llm.close()
+            server.shutdown()
+
+
 def run(args):
     exe = "test_agent" if args[0] == "agent" else "test_net"
     args = args[1:] if args[0] == "agent" else args
@@ -483,6 +510,7 @@ def main():
     bridge = BridgeServer(("127.0.0.1", 0), fake_backend())
     ok &= run(["bridge", serve(bridge)])
     ok &= run(["dead", free_port()])
+    ok &= run_map_test()
     for mode in ("on", "off"):  # the bridge's idle timeout, with and without keepalive pings
         idle = BridgeServer(("127.0.0.1", 0), ProgramManager(lambda path: None).methods(), idle_timeout=1.2)
         ok &= run(["keepalive", serve(idle), mode])
@@ -537,7 +565,7 @@ def main():
             srv.scenario, srv.requests, srv.problems, srv.last_tools = scenario, [], [], []
             rport, rsrv = 0, None
             if scenario.startswith("reasoner"):
-                srv.expected_tools = 31  # the 30 tools plus consult_reasoner
+                srv.expected_tools = AGENT_TOOLS + 1  # plus consult_reasoner
                 if scenario == "reasoner":
                     rsrv = Tcp(("127.0.0.1", 0), AgentModelHandler)
                     rsrv.scenario, rsrv.requests, rsrv.problems, rsrv.last_tools = "reasoner-model", [], [], []

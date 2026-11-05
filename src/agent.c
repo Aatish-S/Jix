@@ -166,12 +166,38 @@ static const AgentTool TOOLS[] = {
      "{\"type\":\"object\",\"properties\":{" FN_PROP ",\"variable\":{\"type\":\"string\"},\"type\":{\"type\":\"string\"}},"
      "\"required\":[\"function\",\"variable\",\"type\"]}",
      1},
+    /* The code map (bridge/map_service.py): built once per program, then the quick way to get oriented. Read-only. */
+    {"build_code_map",
+     "Build (or load the saved copy of) the code map of the open program: its classes and functions, who calls whom, and "
+     "summaries where they have been written. A big program takes a minute or two; call again to see progress. Needed once "
+     "before the other code_map tools.",
+     "{\"type\":\"object\",\"properties\":{\"force\":{\"type\":\"boolean\",\"description\":\"rebuild even if a saved map "
+     "exists (after renaming functions)\"}}}",
+     0},
+    {"code_map_overview",
+     "A one-screen picture of the open program from its code map: size, the main folders/packages with what each does, the "
+     "classes everything else calls into, and what the functions do (network, crypto, file ...). Start here to get oriented.",
+     "{\"type\":\"object\",\"properties\":{}}", 0},
+    {"code_map_find",
+     "Search the code map by name (functions, classes, folders); also matches words in written summaries. Returns address, "
+     "size and what each does when a summary exists.",
+     "{\"type\":\"object\",\"properties\":{\"query\":{\"type\":\"string\",\"description\":\"part of a name, path or summary\"},"
+     "\"kind\":{\"type\":\"string\",\"enum\":[\"any\",\"function\",\"class\",\"folder\"]}," LIMIT_PROP("100") "," OFFSET_PROP
+     "},\"required\":[\"query\"]}",
+     0},
+    {"code_map_explain",
+     "Explain one function, class or folder from the code map: what it does (summary), and for a function who calls it and "
+     "what it calls, each with their summaries; for a class or folder what it contains.",
+     "{\"type\":\"object\",\"properties\":{\"function\":{\"type\":\"string\",\"description\":\"function address (0x...) or name, or "
+     "a class or folder path from the map, like com/acme/util/Net\"}},\"required\":[\"function\"]}",
+     0},
 };
 
 /* The tools that run through the bridge's tool_call and come back as ready-made text. */
 static const char *const TEXT_TOOLS[] = {"find_call_paths", "get_call_tree", "reachable_imports", "scan_dangerous_calls",
                                          "search_code", "find_constants", "find_bytes", "get_memory_map", "get_pe_info",
-                                         "get_type", "set_function_signature", "create_struct", "retype_variable"};
+                                         "get_type", "set_function_signature", "create_struct", "retype_variable",
+                                         "build_code_map", "code_map_overview", "code_map_find", "code_map_explain"};
 
 static int is_text_tool(const char *name)
 {
@@ -195,6 +221,9 @@ static const char SYSTEM_PROMPT[] =
     "can this entry point do?), find_call_paths (can A reach B?), scan_dangerous_calls, find_constants / find_bytes (crypto), "
     "get_pe_info / get_memory_map. Fix types with set_function_signature, create_struct and retype_variable (the user approves "
     "each).\n"
+    "- To get oriented in a big program, call code_map_overview first (build_code_map once if it says there is no map yet), "
+    "then code_map_find and code_map_explain: they give what classes and functions do and who calls what, far faster than "
+    "reading code. They only read; summaries in them were written by a model and may be marked stale or unverified.\n"
     "- Keep notes: once you know what a function does, save a one-line summary with save_note (its address and the text). "
     "Before reading a function, check get_notes: a saved summary may already answer the question.\n"
     "- When you are done, answer with a short summary of what you found and what you changed. If a tool reports an error, "

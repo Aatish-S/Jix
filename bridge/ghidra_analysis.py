@@ -58,6 +58,9 @@ class AnalysisMixin:
         """After an edit: names and decompiled text are out of date (references and imports are not)."""
         self._ginfo_cache.clear()
         self._text_cache.clear()
+        code_map = getattr(self, "_map", None)
+        if code_map is not None:
+            code_map.invalidate_names()
 
     def analysis_methods(self) -> dict:
         return {

@@ -13,6 +13,7 @@
 #include <windows.h>
 #include <commdlg.h>
 #include <shlobj.h>
+#include <shellapi.h>
 
 #include <stdarg.h>
 #include <stdio.h>
@@ -42,6 +43,8 @@
 #include "settings.h"
 #include "textview.h"
 #include "workspace.h"
+#include "mapview.h"
+#include "mapui.h"
 
 #define LIST_PAGE 2000
 #define HISTORY_MAX 8
@@ -115,7 +118,7 @@ typedef enum {
     ACT_SCAN_CRYPTO,
     ACT_ESCAPE
 } Action;
-typedef enum { TAB_FILES, TAB_FUNCTIONS } LeftTab;
+typedef enum { TAB_FILES, TAB_FUNCTIONS, TAB_MAP } LeftTab;
 
 /* Workspace: a folder of binaries on the bridge's machine, and the one program open in it. */
 typedef struct {
@@ -237,6 +240,8 @@ typedef struct {
     char overflow_addr[24];
 
     Workspace ws;
+    MapView mv;          /* the code map: Map tab, summaries window, the line above the code */
+    int mv_sum_open;
 
     char prompt[256];
     char model[96];
@@ -424,6 +429,7 @@ static void select_function(int idx)
     if (!g.hist_nav) hist_push(f->addr);
     snprintf(g.cur_name, sizeof g.cur_name, "%s", f->name);
     snprintf(g.cur_addr, sizeof g.cur_addr, "%s", f->addr);
+    mv_function_selected(&g.mv, f->addr);
     free(g.orig_code);
     g.orig_code = NULL;
     show_code("Decompiling...", VIEW_ORIGINAL);
@@ -440,6 +446,14 @@ static void select_function(int idx)
             show_code("Not connected to the Ghidra bridge.", VIEW_ORIGINAL);
         }
     }
+}
+
+/* Open a file (an exported map.html) with the program the system uses for it. */
+static void open_external(const char *path)
+{
+    wchar_t wide[WS_PATH_MAX + 8];
+    if (MultiByteToWideChar(CP_UTF8, 0, path, -1, wide, (int)(sizeof wide / sizeof wide[0])) <= 0) return;
+    if ((INT_PTR)ShellExecuteW(g_wnd, L"open", wide, NULL, NULL, SW_SHOWNORMAL) <= 32) set_status("Could not open %s", path);
 }
 
 /* ---- workspace ---------------------------------------------------------- */
@@ -539,6 +553,7 @@ static void clear_program_view(void)
 {
     if (g.agent) agent_reset(g.agent); /* what the AI learned belonged to the previous program */
     nw_clear();
+    mv_reset(&g.mv);
     funcs_reset();
     g.list_gen++;
     g.program[0] = '\0';
@@ -1792,6 +1807,10 @@ static void on_bridge_event(BrEvent *ev)
         set_status("Bridge disconnected: %s (retrying)", ev->msg);
         break;
     case BR_EV_RESPONSE:
+        if (ev->kind == BR_REQ_MAP) {
+            mv_on_response(&g.mv, ev->tag, &ev->resp);
+            break;
+        }
         if (ev->kind == BR_REQ_AGENT) {
             char *colon;
             unsigned serial = (unsigned)strtoul(ev->tag, &colon, 10);
@@ -2133,14 +2152,31 @@ static void pane_files(struct nk_context *ctx, int row_h)
     }
 }
 
+static void pane_map(struct nk_context *ctx, int row_h)
+{
+    struct nk_rect r = nk_window_get_content_region(ctx);
+    float sp = ctx->style.window.spacing.y;
+    MapUiOut out;
+    memset(&out, 0, sizeof out);
+    mapui_pane(ctx, row_h, &g.mv, r.h - TAB_ROW_H(row_h, sp) - 18, &out);
+    if (out.go_addr[0]) {
+        int idx = find_func_by_addr(out.go_addr);
+        if (idx >= 0) select_function(idx);
+        else set_status("%s is not in the function list (Ghidra may not list it as a function).", out.go_addr);
+    }
+    if (out.open_summaries) g.mv_sum_open = 1;
+}
+
 static void pane_left(struct nk_context *ctx, int row_h)
 {
-    float ratio[2] = {0.5f, 0.5f};
-    int files = g.ws.tab == TAB_FILES, funcs = !files;
-    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 2, ratio);
+    float ratio[3] = {0.34f, 0.33f, 0.33f};
+    int files = g.ws.tab == TAB_FILES, funcs = g.ws.tab == TAB_FUNCTIONS, map = g.ws.tab == TAB_MAP;
+    nk_layout_row(ctx, NK_DYNAMIC, (float)row_h + 4, 3, ratio);
     if (nk_selectable_label(ctx, "Files", NK_TEXT_CENTERED, &files) && files) g.ws.tab = TAB_FILES;
     if (nk_selectable_label(ctx, "Functions", NK_TEXT_CENTERED, &funcs) && funcs) g.ws.tab = TAB_FUNCTIONS;
+    if (nk_selectable_label(ctx, "Map", NK_TEXT_CENTERED, &map) && map) g.ws.tab = TAB_MAP;
     if (g.ws.tab == TAB_FILES) pane_files(ctx, row_h);
+    else if (g.ws.tab == TAB_MAP) pane_map(ctx, row_h);
     else pane_functions(ctx, row_h);
 }
 
@@ -2393,6 +2429,8 @@ static void code_bar(struct nk_context *ctx, int row_h)
     }
 }
 
+static void fit_line(const char *s, int cols, char *out, size_t n);
+
 static void pane_code(struct nk_context *ctx, int row_h)
 {
     struct nk_rect r = nk_window_get_content_region(ctx);
@@ -2418,6 +2456,25 @@ static void pane_code(struct nk_context *ctx, int row_h)
     if (nk_button_label(ctx, "Revert") && g.orig_code) show_code(g.orig_code, VIEW_ORIGINAL);
     if (g.view == VIEW_ORIGINAL || !g.orig_code) nk_widget_disable_end(ctx);
 
+    if (g.mv.state == MV_READY && g.mv.code_in_map && g.cur_addr[0]) {   /* what the map says this function does */
+        float sratio[2] = {0.80f, 0.20f};
+        char line[420], fit[420];
+        static const char sample[] = "0123456789abcdefghijklmnopqrstuvwxyz ";
+        const struct nk_user_font *font = ctx->style.font;
+        float cw = font->width(font->userdata, font->height, sample, (int)sizeof sample - 1) / (float)(sizeof sample - 1);
+        int cols = cw > 1.0f ? (int)((r.w * 0.80f - 24) / cw) : 60;
+        nk_layout_row(ctx, NK_DYNAMIC, (float)row_h, 2, sratio);
+        if (g.mv.code_summary[0]) snprintf(line, sizeof line, "Map: %s%s%s", g.mv.code_summary, g.mv.code_stale ? "  (code changed since)" : "",
+                                            g.mv.code_unverified ? "  (unverified)" : "");
+        else snprintf(line, sizeof line, "Map: no summary yet (Map tab > Summaries...)");
+        fit_line(line, cols, fit, sizeof fit);
+        nk_label_colored(ctx, fit, NK_TEXT_LEFT, g.mv.code_summary[0] ? th_c(TH_CYAN) : th_c(TH_DIM));
+        if (nk_button_label(ctx, "Show in map")) {
+            g.ws.tab = TAB_MAP;
+            mv_reveal_function(&g.mv, g.cur_addr);
+        }
+        used += (float)row_h + sp;
+    }
     if (g.bar.mode != BAR_NONE) {
         code_bar(ctx, row_h);
         used += (float)row_h + 4 + sp;
@@ -3075,10 +3132,11 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     }
 
     nk_layout_row_push(ctx, menu_w(ctx, "View"));
-    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 11.0f * (rh + 6) + 20))) {
+    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 12.0f * (rh + 6) + 20))) {
         nk_layout_row_dynamic(ctx, rh, 1);
         if (nk_menu_item_label(ctx, "Files tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FILES;
         if (nk_menu_item_label(ctx, "Functions tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FUNCTIONS;
+        if (nk_menu_item_label(ctx, "Map tab", NK_TEXT_LEFT)) g.ws.tab = TAB_MAP;
         if (nk_menu_item_label(ctx, g.ws.show_all ? "[x] Show all file types" : "[ ] Show all file types",
                                NK_TEXT_LEFT)) {
             g.ws.show_all = !g.ws.show_all;
@@ -3106,8 +3164,20 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     }
 
     nk_layout_row_push(ctx, menu_w(ctx, "Analyze"));
-    if (nk_menu_begin_label(ctx, "Analyze", NK_TEXT_LEFT, nk_vec2(540, 5.0f * (rh + 6) + 20))) {
+    if (nk_menu_begin_label(ctx, "Analyze", NK_TEXT_LEFT, nk_vec2(540, 9.0f * (rh + 6) + 20))) {
         nk_layout_row_dynamic(ctx, rh, 1);
+        if (!has_program) nk_widget_disable_begin(ctx);
+        if (nk_menu_item_label(ctx, "Code map: show the Map tab", NK_TEXT_LEFT) && has_program) g.ws.tab = TAB_MAP;
+        if (nk_menu_item_label(ctx, "Code map: write summaries...", NK_TEXT_LEFT) && has_program) {
+            g.ws.tab = TAB_MAP;
+            g.mv_sum_open = 1;
+        }
+        if (nk_menu_item_label(ctx, "Code map: export map.html and open it", NK_TEXT_LEFT) && has_program) {
+            g.ws.tab = TAB_MAP;
+            mv_export(&g.mv);
+        }
+        if (!has_program) nk_widget_disable_end(ctx);
+        nk_label(ctx, "", NK_TEXT_LEFT);
         menu_item(ctx, "What is this file? (PE facts)", has_program, ACT_SCAN_PE);
         menu_item(ctx, "Memory map and packing check", has_program, ACT_SCAN_MEMORY);
         menu_item(ctx, "Scan for risky calls (strcpy, sprintf ...)", has_program, ACT_SCAN_RISKY);
@@ -3174,17 +3244,17 @@ static void draw_ui(struct nk_context *ctx, int w, int h, int row_h)
         nk_layout_row_dynamic(ctx, banner_h, 1);
         if (nk_widget(&bounds, ctx)) theme_banner(ctx, bounds, now, &ts);
         nk_layout_row_begin(ctx, NK_DYNAMIC, gh, 3);
-        nk_layout_row_push(ctx, 0.22f);
+        nk_layout_row_push(ctx, g.ws.tab == TAB_MAP ? 0.34f : 0.22f);
         if (nk_group_begin_titled(ctx, "g_funcs", "Workspace", NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
             pane_left(ctx, row_h);
             nk_group_end(ctx);
         }
-        nk_layout_row_push(ctx, 0.44f);
+        nk_layout_row_push(ctx, g.ws.tab == TAB_MAP ? 0.36f : 0.44f);
         if (nk_group_begin_titled(ctx, "g_code", "Decompiled pseudocode", NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
             pane_code(ctx, row_h);
             nk_group_end(ctx);
         }
-        nk_layout_row_push(ctx, 0.34f);
+        nk_layout_row_push(ctx, g.ws.tab == TAB_MAP ? 0.30f : 0.34f);
         if (nk_group_begin_titled(ctx, "g_llm", "Local LLM analysis", NK_WINDOW_BORDER | NK_WINDOW_TITLE)) {
             pane_llm(ctx, row_h);
             nk_group_end(ctx);
@@ -3378,6 +3448,8 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     OleInitialize(NULL); /* the folder picker's modern dialog style needs COM */
     g.start_ms = nb_now_ms();
     bridge_init(&g.bridge, st->bridge_host, st->bridge_port);
+    mv_init(&g.mv);
+    mv_attach_bridge(&g.mv, &g.bridge);
     g.llm = llm_create(&st->llm);
     {
         AgentHost ah;
@@ -3461,6 +3533,12 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         net = pump_network();
         bridge_keepalive(&g.bridge, 60000u); /* the bridge drops a connection that is silent for 5 minutes */
         ws_tick();
+        mv_set_active(&g.mv, bridge_is_connected(&g.bridge) && g.ws.loaded[0] && strcmp(g.ws.state, "ready") == 0);
+        mv_poll(&g.mv, nb_now_ms());
+        {
+            char page[520];
+            if (mv_take_open_path(&g.mv, page, sizeof page)) open_external(page);
+        }
         if (bridge_supervise()) redraw = 2;
         if (g.ag_answer) {
             ag_process_answer();
@@ -3479,6 +3557,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                 draw_ui(ctx, rc.right, rc.bottom, row_h);
                 draw_think(ctx, rc.right, rc.bottom, row_h);
                 draw_notes(ctx, rc.right, rc.bottom, row_h);
+                if (g.mv_sum_open) g.mv_sum_open = mapui_summaries(ctx, rc.right, rc.bottom, row_h, &g.mv, &g.settings.llm);
                 draw_ctxmenu(ctx, rc.right, rc.bottom, row_h);
                 draw_settings(ctx, rc.right, rc.bottom, row_h);
                 nk_gdi_render(th_c(TH_BG));
@@ -3500,6 +3579,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     cJSON_Delete(g.nw_notes);
     cJSON_Delete(g.nw_journal);
     free(g.report_text);
+    mv_free(&g.mv);
     nb_net_shutdown();
     if (g.trace) fclose(g.trace);
     nk_gdifont_del(g_font);
