@@ -49,6 +49,8 @@
 #include "workspace.h"
 #include "mapview.h"
 #include "mapui.h"
+#include "activity.h"
+#include "activityui.h"
 
 #define LIST_PAGE 2000
 #define HISTORY_MAX 8
@@ -117,6 +119,7 @@ typedef enum {
     ACT_BRIDGE_LOG,
     ACT_THINKING,
     ACT_NOTES,
+    ACT_AGENTLOG,
     ACT_EXPORT_REPORT,
     ACT_SAVE_REPORT,
     ACT_UNDO_LAST,
@@ -281,6 +284,11 @@ typedef struct {
     uint64_t ann_next_ms;
     char ann_msg[240];
 
+    /* Agent activity window: what an outside agent (Hermes ...) is doing through Jix's MCP server, live */
+    AlLog act;
+    int act_open, act_inflight, act_auto_opened;
+    uint64_t act_next_ms;
+
     /* command palette (Ctrl+K) and call-graph window */
     int pal_open, pal_focus, pal_sel, pal_move;
     char pal_q[64];
@@ -319,6 +327,7 @@ static void list_ai_tools(void);
 static void run_scan(const char *title, const char *tool, const char *args_json);
 static void ann_reset(void);
 static void ann_toggle(void);
+static void act_toggle(void);
 static void bm_reload(void);
 static void llm_proc_stop(void);
 static int is_generated_name(const char *name);
@@ -1157,6 +1166,7 @@ static void run_extra_action(Action a, int *dialog)
     case ACT_BRIDGE_LOG: show_bridge_log(); break;
     case ACT_THINKING: think_toggle(); break;
     case ACT_NOTES: notes_toggle(); break;
+    case ACT_AGENTLOG: act_toggle(); break;
     case ACT_EXPORT_REPORT: request_report(); break;
     case ACT_UNDO_LAST: undo_last_edit(); break;
     case ACT_AI_TOOLS: list_ai_tools(); break;
@@ -1821,6 +1831,57 @@ static void on_annotate_result(const char *tag, const JrResponse *resp)
     }
 }
 
+/* ---- Agent activity: ask the bridge what an outside agent (Hermes through jix_mcp.py) has been doing ---- */
+
+static void act_toggle(void)
+{
+    g.act_open = !g.act_open;
+    g.act_next_ms = 0; /* look now */
+}
+
+/* Polls about twice a second while the window is open, and every few seconds while it is closed (so it can open itself the
+ * first time an agent shows up). A poll is a few hundred bytes. */
+static void act_tick(void)
+{
+    uint64_t now = nb_now_ms();
+    if (g.act_inflight || g.act.unsupported || !g.act.calls || !bridge_is_connected(&g.bridge) || now < g.act_next_ms) return;
+    g.act_next_ms = now + (g.act_open ? 500u : 2500u);
+    if (bridge_request(&g.bridge, BR_REQ_ACTIVITY, "agent_activity_list", al_poll_params(&g.act), "list") >= 0) g.act_inflight = 1;
+}
+
+static void act_clear(void)
+{
+    al_forget(&g.act);
+    g.act.sel[0] = '\0';
+    if (bridge_request(&g.bridge, BR_REQ_ACTIVITY, "agent_activity_clear", NULL, "clear") >= 0) g.act_next_ms = 0;
+}
+
+static void act_on_response(const char *tag, const JrResponse *resp)
+{
+    int fresh, edits, notes;
+    if (!strcmp(tag, "clear")) return;
+    g.act_inflight = 0;
+    if (resp->is_error) {
+        if (resp->code == -32601) g.act.unsupported = 1; /* METHOD_NOT_FOUND: a bridge from before this feature */
+        return;
+    }
+    if (al_apply(&g.act, resp->result) < 0) return;
+    al_take(&g.act, &fresh, &edits, &notes);
+    if (fresh > 0 && !g.act_open && !g.act_auto_opened) { /* the first sign of an agent: show the window, once */
+        g.act_open = 1;
+        g.act_auto_opened = 1;
+    }
+    if (edits > 0) { /* the agent changed names, comments or types: reload what is on screen */
+        funcs_reset();
+        g.list_gen++;
+        request_list_page(0);
+        g.nw_stale = 1;
+        overview_request();
+    } else if (notes > 0) {
+        g.nw_stale = 1;
+    }
+}
+
 /* ---- Bookmarks ---- */
 
 static void bm_reload(void)
@@ -2248,6 +2309,9 @@ static void on_bridge_event(BrEvent *ev)
     switch (ev->type) {
     case BR_EV_CONNECTED:
         set_status("Bridge connected.");
+        g.act.unsupported = 0;
+        g.act_inflight = 0;
+        g.act_next_ms = 0;
         g.ws.pending_open[0] = '\0';
         ws_request_status("sync");
         break;
@@ -2256,10 +2320,15 @@ static void on_bridge_event(BrEvent *ev)
             agent_bridge_error(g.agent, agent_waiting_call(g.agent), "the Ghidra bridge disconnected");
         g.decompiling = 0;
         g.ann_inflight = 0;
+        g.act_inflight = 0;
         g.ws.polling = g.ws.poll_inflight = 0;
         set_status("Bridge disconnected: %s (retrying)", ev->msg);
         break;
     case BR_EV_RESPONSE:
+        if (ev->kind == BR_REQ_ACTIVITY) {
+            act_on_response(ev->tag, &ev->resp);
+            break;
+        }
         if (ev->kind == BR_REQ_MAP) {
             mv_on_response(&g.mv, ev->tag, &ev->resp);
             break;
@@ -3841,6 +3910,7 @@ static const PalItem PAL_ITEMS[] = {
     {"Find in code (Ctrl+F)", ACT_FIND, 0, 0},
     {"Go to line, address or function (Ctrl+G)", ACT_GOTO, 0, 0},
     {"Notes and edit history", ACT_NOTES, 0, 0},
+    {"Agent activity: watch what Hermes does through Jix", ACT_AGENTLOG, 0, 0},
     {"Undo the last edit", ACT_UNDO_LAST, 1, 0},
     {"Export report (Markdown)", ACT_EXPORT_REPORT, 1, 0},
     {"AI thinking window", ACT_THINKING, 0, 0},
@@ -4144,7 +4214,7 @@ static void menu_bar(struct nk_context *ctx, int row_h)
     }
 
     nk_layout_row_push(ctx, menu_w(ctx, "View"));
-    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(340, 15.0f * (rh + 6) + 20))) {
+    if (nk_menu_begin_label(ctx, "View", NK_TEXT_LEFT, nk_vec2(400, 16.0f * (rh + 6) + 20))) {
         nk_layout_row_dynamic(ctx, rh, 1);
         if (nk_menu_item_label(ctx, "Files tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FILES;
         if (nk_menu_item_label(ctx, "Functions tab", NK_TEXT_LEFT)) g.ws.tab = TAB_FUNCTIONS;
@@ -4170,6 +4240,7 @@ static void menu_bar(struct nk_context *ctx, int row_h)
         }
         menu_item(ctx, g.think_open ? "[x] AI thinking window" : "[ ] AI thinking window", 1, ACT_THINKING);
         menu_item(ctx, g.nw_open ? "[x] Notes and edit history" : "[ ] Notes and edit history", 1, ACT_NOTES);
+        menu_item(ctx, g.act_open ? "[x] Agent activity (what Hermes is doing)" : "[ ] Agent activity (what Hermes is doing)", 1, ACT_AGENTLOG);
         menu_item(ctx, g.cg_open ? "[x] Call graph window" : "[ ] Call graph window", g.cur_addr[0] != 0, ACT_CALLGRAPH);
         menu_item(ctx, "Command palette    Ctrl+K", 1, ACT_PALETTE);
         menu_item(ctx, "Zoom In    Ctrl+=", 1, ACT_ZOOM_IN);
@@ -4450,6 +4521,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     }
     SetUnhandledExceptionFilter(crash_filter);
     ann_init();
+    al_init(&g.act);
     bm_init(&g.bm);
     g.bm_sel = -1;
     if (settings_load(st, g.settings_file) < 0) {
@@ -4576,6 +4648,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
         bridge_keepalive(&g.bridge, 60000u); /* the bridge drops a connection that is silent for 5 minutes */
         ws_tick();
         ann_tick();
+        act_tick();
         if (llm_proc_supervise()) redraw = 2;
         mv_set_active(&g.mv, bridge_is_connected(&g.bridge) && g.ws.loaded[0] && strcmp(g.ws.state, "ready") == 0);
         mv_poll(&g.mv, nb_now_ms());
@@ -4602,6 +4675,11 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
                 draw_think(ctx, rc.right, rc.bottom, row_h);
                 draw_notes(ctx, rc.right, rc.bottom, row_h);
                 draw_annotate(ctx, rc.right, rc.bottom, row_h);
+                if (g.act_open) {
+                    int cleared = 0;
+                    g.act_open = actui_window(ctx, rc.right, rc.bottom, row_h, &g.act, g.bridge.port, bridge_is_connected(&g.bridge), &cleared);
+                    if (cleared) act_clear();
+                }
                 draw_callgraph(ctx, rc.right, rc.bottom, row_h);
                 draw_palette(ctx, rc.right, rc.bottom, row_h);
                 if (g.mv_sum_open) g.mv_sum_open = mapui_summaries(ctx, rc.right, rc.bottom, row_h, &g.mv, &g.settings.llm);
@@ -4624,6 +4702,7 @@ int WINAPI WinMain(HINSTANCE inst, HINSTANCE prev, LPSTR cmd, int show)
     llm_destroy(g.rllm);
     llm_destroy(g.llm);
     tv_free(&g.think);
+    al_free(&g.act);
     cJSON_Delete(g.nw_notes);
     cJSON_Delete(g.nw_journal);
     free(g.report_text);

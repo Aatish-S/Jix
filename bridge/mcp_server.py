@@ -25,8 +25,9 @@ from pathlib import Path
 from typing import Any, BinaryIO
 
 from . import protocol as P
-from .mcp_tools import (EDIT_ALL, EDIT_LEVELS, EDIT_SAFE, MAX_TEXT, NEEDS_LLM, Param, Tool, ToolError, allowed, build_tools,
-                        clean, clip, r_program_info)
+from .activity import ActivitySink
+from .mcp_tools import (EDIT_ALL, EDIT_LEVELS, EDIT_SAFE, MAX_TEXT, NEEDS_LLM, NOTES, READ, Param, Tool, ToolError, allowed,
+                        build_tools, clean, clip, r_program_info)
 from . import mcp_extras as X
 from .server import is_loopback
 
@@ -160,12 +161,13 @@ def _text_result(text: str, is_error: bool = False) -> dict:
 
 
 class McpServer:
-    def __init__(self, caller: Any, edits: str = "safe", llm: dict | None = None):
+    def __init__(self, caller: Any, edits: str = "safe", llm: dict | None = None, activity: ActivitySink | None = None):
         if edits not in EDIT_LEVELS:
             raise ValueError(f"edits must be one of {EDIT_LEVELS}")
         self.caller = caller
         self.edits = edits
         self.llm = llm  # {model, dialect, host, port, ...} for auto_annotate; None = that tool is not offered
+        self.activity = activity  # reports each tool call to the Jix window's "Agent activity" view; None = not reported
         self.tools = {t.name: t for t in build_tools()}
         self.initialized = False
 
@@ -200,6 +202,9 @@ class McpServer:
         if method == "initialize":
             wanted = params.get("protocolVersion")
             self.initialized = True
+            info = params.get("clientInfo")
+            if self.activity is not None and isinstance(info, dict) and isinstance(info.get("name"), str):
+                self.activity.client = info["name"]  # who is calling, for the activity view
             return {
                 "protocolVersion": wanted if wanted in SUPPORTED_VERSIONS else SUPPORTED_VERSIONS[0],
                 "capabilities": {"tools": {"listChanged": False}, "resources": {"listChanged": False, "subscribe": False},
@@ -253,6 +258,19 @@ class McpServer:
         return out
 
     def call_tool(self, name: str, args: Any) -> dict:
+        """Runs one tool; if an activity sink is set, the Jix window is told when it starts and how it ended."""
+        if self.activity is None:
+            return self._call_tool(name, args)
+        tool = self.tools.get(name)
+        kind = "open" if name == "open_program" else "read" if tool is None or tool.access == READ else "notes" if tool.access == NOTES else "edit"
+        call = self.activity.start(name, args, kind)
+        t0 = time.monotonic()
+        result = self._call_tool(name, args)
+        content = result.get("content") or [{}]
+        self.activity.finish(call, name, not result.get("isError"), (time.monotonic() - t0) * 1000, content[0].get("text", ""), kind)
+        return result
+
+    def _call_tool(self, name: str, args: Any) -> dict:
         try:
             if name == "open_program":
                 return _text_result(self._open_program(args))
@@ -408,6 +426,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap.add_argument("--project-dir", type=Path, help="where Ghidra keeps its projects (default: the Jix window's, if present)")
     ap.add_argument("--ghidra-dir", help="Ghidra install folder (default: GHIDRA_INSTALL_DIR or auto-detect)")
     ap.add_argument("--no-analyze", action="store_true", help="skip Ghidra's auto-analysis when opening a program")
+    ap.add_argument("--no-activity", action="store_true",
+                    help="do not report tool calls to the Jix window's Agent activity view (Analyze > Agent activity)")
     g = ap.add_argument_group("local model (enables the auto_annotate tool)")
     g.add_argument("--llm-model", help="model name on a local server (Ollama or an OpenAI-compatible one such as LM Studio)")
     g.add_argument("--llm-dialect", choices=("ollama", "openai"), default="openai")
@@ -469,7 +489,7 @@ def main(argv: list[str] | None = None) -> int:
             log.info("attached to the Jix bridge at %s", args.attach)
         else:
             caller, manager = build_local(args)
-        server = McpServer(caller, args.edits, llm_from_args(args))
+        server = McpServer(caller, args.edits, llm_from_args(args), None if args.no_activity else ActivitySink(caller))
         log.info("Jix MCP server %s ready (edits: %s)", VERSION, args.edits)
         server.serve(sys.stdin.buffer, out)
     except (ValueError, P.BridgeError) as e:

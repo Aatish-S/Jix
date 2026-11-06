@@ -174,10 +174,12 @@ def scan(root: Path, show_all: bool = False) -> tuple[list[dict], bool]:
 
 class ProgramManager:
     def __init__(self, opener: Opener, state_dir: Path | None = None):
+        from .activity import ActivityLog
         from .annotate_service import AnnotateService
 
         self._opener = opener
         self._annotate = AnnotateService(self, state_dir)
+        self.activity = ActivityLog()  # tool calls made by outside agents (the MCP server), for the Agent activity window
         self._lock = threading.RLock()  # guards the fields below
         self._call_lock = threading.RLock()  # held while a request runs on the backend
         self._root: Path | None = None
@@ -207,6 +209,7 @@ class ProgramManager:
         for name in PROGRAM_METHODS:
             m[name] = self._delegate(name)
         m.update(self._annotate.methods())
+        m.update(self.activity.methods())
         return m
 
     def overview(self, params: dict) -> dict:

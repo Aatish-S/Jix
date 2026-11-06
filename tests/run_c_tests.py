@@ -23,7 +23,7 @@ from bridge.workspace import ProgramManager  # noqa: E402
 
 BUILD = ROOT / "build" / "test"
 SRC = ROOT / "src"
-SOURCES = ["netio.c", "jsonrpc.c", "mcp.c", "analysis.c", "bridge_client.c", "llm.c", "textview.c", "workspace.c", "settings.c", "probe.c", "highlight.c", "find.c", "bridge_proc.c", "agent.c", "annotate_ui.c", "bookmarks.c", "llm_proc.c", "palette.c", "mapview.c"]
+SOURCES = ["activity.c", "netio.c", "jsonrpc.c", "mcp.c", "analysis.c", "bridge_client.c", "llm.c", "textview.c", "workspace.c", "settings.c", "probe.c", "highlight.c", "find.c", "bridge_proc.c", "agent.c", "annotate_ui.c", "bookmarks.c", "llm_proc.c", "palette.c", "mapview.c"]
 
 REFACTORED = {
     "refactored_code": "```c\nuint32_t compute_checksum(const uint8_t *buf, size_t len)\n{\n    return 0;\n}\n```",

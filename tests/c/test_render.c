@@ -1,7 +1,7 @@
 /* Draws the code map panels off-screen (Nuklear on a GDI memory bitmap, no window) and writes each state to a BMP, so
  * the layout can be looked at and a crash while drawing is caught. Usage: test_render <output folder>. Windows only.
- * Build: gcc -std=c99 -Isrc -Ithird_party tests/c/test_render.c src/mapview.c src/bridge_client.c src/netio.c src/jsonrpc.c
- *        third_party/cJSON.c -o build/test/test_render -lgdi32 -lmsimg32 -luser32 -lws2_32 */
+ * Build: gcc -std=c99 -Isrc -Ithird_party tests/c/test_render.c src/mapview.c src/activity.c src/textview.c src/bridge_client.c src/netio.c
+ *        src/jsonrpc.c third_party/cJSON.c -o build/test/test_render -lgdi32 -lmsimg32 -luser32 -lws2_32 */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
@@ -22,6 +22,7 @@
 
 #include "mapview.h"
 #include "mapui.h"
+#include "activityui.h"
 
 #define W 900
 #define H 760
@@ -201,6 +202,56 @@ static void draw_scene(MapView *mv, Scene scene, const char *name)
     CHECK(save_bmp(name));
 }
 
+static void draw_activity(AlLog *a, const char *name, int connected)
+{
+    int frame, cleared = 0, open = 1;
+    for (frame = 0; frame < 4; frame++) {
+        nk_input_begin(g_ctx);
+        nk_input_end(g_ctx);
+        open = actui_window(g_ctx, W, H, ROW_H, a, 9876, connected, &cleared);
+        nk_gdi_render(th_c(TH_BG));
+    }
+    CHECK(open && !cleared);
+    CHECK(save_bmp(name));
+}
+
+static void activity_events(AlLog *a, const char *json)
+{
+    cJSON *r = cJSON_Parse(json);
+    CHECK(al_apply(a, r) >= 0);
+    cJSON_Delete(r);
+}
+
+static void test_activity_window(void)
+{
+    AlLog a;
+    al_init(&a);
+    draw_activity(&a, "activity_empty", 1);
+    draw_activity(&a, "activity_disconnected", 0);
+    activity_events(&a,
+        "{\"epoch\":\"e\",\"rev\":9,\"events\":["
+        "{\"call\":\"1\",\"tool\":\"program_status\",\"client\":\"hermes-agent\",\"args\":\"\",\"kind\":\"read\",\"state\":\"ok\",\"t\":1762399420,\"ms\":4,\"size\":210,\"preview\":\"Program: bricks ball puzzle 1.1.23.apk (ready)\\n3105 functions, 41 named.\",\"rev\":1},"
+        "{\"call\":\"2\",\"tool\":\"list_functions\",\"client\":\"hermes-agent\",\"args\":\"filter=ad, only_unnamed=false\",\"kind\":\"read\",\"state\":\"ok\",\"t\":1762399424,\"ms\":31,\"size\":640,\"preview\":\"6 of 3105 functions:\\n0x1a2c80 fetchAds (96 bytes) in com::brick::GameActivity\\n0x1a2d10 loadAd (52 bytes)\\n0x1a2e00 cacheResult (40 bytes)\",\"rev\":2},"
+        "{\"call\":\"3\",\"tool\":\"analyze_function\",\"client\":\"hermes-agent\",\"args\":\"function=com::brick::GameActivity::fetchAds\",\"kind\":\"read\",\"state\":\"ok\",\"t\":1762399431,\"ms\":812,\"size\":9100,\"preview\":\"Function com::brick::GameActivity::fetchAds at 0x1a2c80, 96 bytes.\\nCalled by (2): onCreate 0x1a2b40, onResume 0x1a2bf0\\nCalls (2): loadAd 0x9f0010, cacheResult 0x1a2e00\\nCode:\\nvoid fetchAds(GameActivity *this)\\n{\\n  if (this->net == 0) return;\\n  loadAd(this->net, this->slot);\\n}\",\"rev\":3},"
+        "{\"call\":\"4\",\"tool\":\"set_comment\",\"client\":\"hermes-agent\",\"args\":\"address=0x1a2c80, text=Requests an ad and caches it.\",\"kind\":\"edit\",\"state\":\"ok\",\"t\":1762399440,\"ms\":22,\"size\":24,\"preview\":\"Comment set at 0x1a2c80 (journal #7).\",\"rev\":4},"
+        "{\"call\":\"5\",\"tool\":\"rename_function\",\"client\":\"hermes-agent\",\"args\":\"function=a, new_name=fetchAds\",\"kind\":\"edit\",\"state\":\"error\",\"t\":1762399447,\"ms\":3,\"size\":110,\"preview\":\"Refused: needs approval. This server only lets the assistant change things nobody has set yet.\",\"rev\":5},"
+        "{\"call\":\"6\",\"tool\":\"save_note\",\"client\":\"hermes-agent\",\"args\":\"address=0x1a2c80, text=ad loader\",\"kind\":\"notes\",\"state\":\"ok\",\"t\":1762399452,\"ms\":2,\"size\":18,\"preview\":\"Note saved.\",\"rev\":6},"
+        "{\"call\":\"7\",\"tool\":\"find_call_paths\",\"client\":\"hermes-agent\",\"args\":\"source=onCreate, target=HttpURLConnection::connect\",\"kind\":\"read\",\"state\":\"running\",\"t\":1762399460,\"ms\":0,\"size\":0,\"preview\":\"\",\"rev\":7}]}");
+    snprintf(a.sel, sizeof a.sel, "3");
+    a.follow = 0;
+    draw_activity(&a, "activity_list", 1);
+    a.follow = 1;
+    draw_activity(&a, "activity_following", 1);
+    a.filter = AL_SHOW_CHANGES;
+    a.follow = 0;
+    draw_activity(&a, "activity_changes_only", 1);
+    a.filter = AL_SHOW_ERRORS;
+    draw_activity(&a, "activity_errors_only", 1);
+    a.unsupported = 1;
+    draw_activity(&a, "activity_old_bridge", 1);
+    al_free(&a);
+}
+
 int main(int argc, char **argv)
 {
     HDC screen;
@@ -299,6 +350,8 @@ int main(int argc, char **argv)
     mapui_count(buf, sizeof buf, 0);
     CHECK(strcmp(buf, "0") == 0);
     mv_free(&mv);
+
+    test_activity_window();
 
     printf(failures ? "%d RENDER FAILURES\n" : "render: all passed\n", failures);
     return failures ? 1 : 0;

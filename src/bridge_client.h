@@ -26,6 +26,7 @@ typedef enum {
     BR_REQ_OVERVIEW,   /* overview: the one-screen summary of the open program; tag = the program name */
     BR_REQ_GRAPH,      /* function_refs for the call-graph window; tag = "callers:<addr>" or "callees:<addr>" */
     BR_REQ_MAP,        /* a map_* call of the code map panel (mapview.c); tag = "m<seq>" */
+    BR_REQ_ACTIVITY,   /* agent_activity_list / agent_activity_clear: what an outside agent does through the MCP server; tag = list | clear */
     BR_REQ_PING        /* keepalive: the bridge closes a connection that stays silent for its idle timeout */
 } BrKind;
 typedef enum { BR_EV_CONNECTED = 1, BR_EV_DISCONNECTED, BR_EV_RESPONSE } BrEventType;

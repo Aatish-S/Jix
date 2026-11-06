@@ -17,6 +17,7 @@ window (menus, Ctrl+K) and from `jix_mcp.py` for AI harnesses such as Hermes.
 | Follow calls visually | **View > Call graph window** | |
 | Run a scan | **Analyze** menu: PE facts, memory map, risky calls, crypto constants, IOCTLs, function tables | [driver-tools.md](driver-tools.md) |
 | Use a model without installing anything | Run `Setup Jix.bat` once, then `Start Jix.bat` | [setup.md](setup.md) |
+| Watch what Hermes (or any MCP client) is doing | **View > Agent activity** (or Ctrl+K: *Agent activity*); it opens by itself the first time an agent calls a tool | [agent-activity.md](agent-activity.md) |
 
 If auto-annotate says "nothing to annotate", the status line now says why and which *Names to improve* setting to change
 (the Dex programs are the usual case: their names are minified or real, not `FUN_xxxx`).

@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 
+#include "activity.h"
 #include "agent.h"
 #include "anim.h"
 #include "analysis.h"
@@ -1595,8 +1596,135 @@ static void test_mapview(void)
     mv_free(&mv);
 }
 
+/* ---- agent activity log (activity.c) ---- */
+
+static int al_apply_json(AlLog *a, const char *json)
+{
+    cJSON *r = cJSON_Parse(json);
+    int n = al_apply(a, r);
+    cJSON_Delete(r);
+    return n;
+}
+
+static void test_activity_log(void)
+{
+    AlLog a;
+    AlCall c;
+    TextView *d;
+    int fresh, edits, notes;
+    char row[500];
+    cJSON *p;
+
+    al_init(&a);
+    p = al_poll_params(&a);
+    CHECK(cJSON_GetObjectItemCaseSensitive(p, "since")->valuedouble == 0 && !strcmp(cJSON_GetObjectItemCaseSensitive(p, "epoch")->valuestring, ""));
+    cJSON_Delete(p);
+    CHECK(al_apply_json(&a, "[]") == -1 && al_apply_json(&a, "{\"epoch\":\"e\"}") == -1); /* not an activity answer */
+
+    /* the first look brings the history; it is not "new" and triggers no reload */
+    CHECK(al_apply_json(&a, "{\"epoch\":\"e1\",\"rev\":3,\"events\":["
+                            "{\"call\":\"a\",\"tool\":\"list_functions\",\"client\":\"hermes\",\"args\":\"filter=ent\",\"kind\":\"read\",\"state\":\"ok\",\"t\":1000,\"ms\":12,\"size\":10,\"preview\":\"1 function\",\"rev\":2},"
+                            "{\"call\":\"b\",\"tool\":\"set_comment\",\"client\":\"hermes\",\"args\":\"address=0x10\",\"kind\":\"edit\",\"state\":\"ok\",\"t\":1001,\"ms\":3,\"size\":2,\"preview\":\"ok\",\"rev\":3}]}") == 2);
+    al_take(&a, &fresh, &edits, &notes);
+    CHECK(a.n == 2 && a.rev == 3 && a.primed && fresh == 0 && edits == 0 && notes == 0);
+    p = al_poll_params(&a);
+    CHECK(cJSON_GetObjectItemCaseSensitive(p, "since")->valuedouble == 3 && !strcmp(cJSON_GetObjectItemCaseSensitive(p, "epoch")->valuestring, "e1"));
+    cJSON_Delete(p);
+
+    /* a new call starts: fresh and running; its end changes the same row, and a finished edit asks for a reload */
+    CHECK(al_apply_json(&a, "{\"epoch\":\"e1\",\"rev\":4,\"events\":["
+                            "{\"call\":\"c\",\"tool\":\"rename_function\",\"client\":\"hermes\",\"args\":\"function=FUN_1\",\"kind\":\"edit\",\"state\":\"running\",\"t\":1002,\"ms\":0,\"size\":0,\"preview\":\"\",\"rev\":4}]}") == 1);
+    al_take(&a, &fresh, &edits, &notes);
+    CHECK(a.n == 3 && fresh == 1 && edits == 0 && al_running(&a) == 1);
+    CHECK(al_apply_json(&a, "{\"epoch\":\"e1\",\"rev\":5,\"events\":["
+                            "{\"call\":\"c\",\"tool\":\"rename_function\",\"client\":\"hermes\",\"args\":\"function=FUN_1\",\"kind\":\"edit\",\"state\":\"ok\",\"t\":1002,\"ms\":9,\"size\":8,\"preview\":\"Renamed.\",\"rev\":5}]}") == 1);
+    al_take(&a, &fresh, &edits, &notes);
+    CHECK(a.n == 3 && fresh == 0 && edits == 1 && notes == 0 && al_running(&a) == 0);
+    al_take(&a, &fresh, &edits, &notes);
+    CHECK(fresh == 0 && edits == 0); /* counts are taken once */
+
+    /* a call first seen already finished (the window polled late) still counts; a failed edit does not */
+    CHECK(al_apply_json(&a, "{\"epoch\":\"e1\",\"rev\":7,\"events\":["
+                            "{\"call\":\"d\",\"tool\":\"save_note\",\"args\":\"\",\"kind\":\"notes\",\"state\":\"ok\",\"t\":1003,\"ms\":1,\"size\":1,\"preview\":\"x\",\"rev\":6},"
+                            "{\"call\":\"e\",\"tool\":\"set_comment\",\"args\":\"\",\"kind\":\"edit\",\"state\":\"error\",\"t\":1004,\"ms\":1,\"size\":4,\"preview\":\"nope\",\"rev\":7}]}") == 2);
+    al_take(&a, &fresh, &edits, &notes);
+    CHECK(fresh == 2 && edits == 0 && notes == 1 && al_errors(&a) == 1 && al_changes(&a) == 3);
+
+    /* calls reported out of order are kept by start time */
+    CHECK(al_apply_json(&a, "{\"epoch\":\"e1\",\"rev\":8,\"events\":["
+                            "{\"call\":\"early\",\"tool\":\"program_status\",\"args\":\"\",\"kind\":\"read\",\"state\":\"ok\",\"t\":900,\"ms\":1,\"size\":1,\"preview\":\"\",\"rev\":8}]}") == 1);
+    CHECK(!strcmp(a.calls[0].call, "early") && !strcmp(a.calls[a.n - 1].call, "e"));
+
+    /* filters */
+    a.filter = AL_SHOW_ERRORS;
+    CHECK(al_count_visible(&a) == 1 && !strcmp(al_newest_visible(&a)->call, "e"));
+    a.filter = AL_SHOW_CHANGES;
+    CHECK(al_count_visible(&a) == 4 && !strcmp(al_newest_visible(&a)->call, "e")); /* b, c, d and the failed edit e: a failed edit is still an attempt */
+    a.filter = AL_SHOW_ALL;
+    CHECK(al_count_visible(&a) == a.n);
+    CHECK(!strcmp(al_filter_label(99), al_filter_label(0)));
+
+    /* one line per call, and the detail text of the selected one */
+    c = *al_find(&a, "a");
+    al_row_text(&c, row, sizeof row);
+    CHECK(strstr(row, "list_functions") && strstr(row, "filter=ent") && strstr(row, "ok, 12 ms") && strstr(row, "read"));
+    al_row_text(al_find(&a, "e"), row, sizeof row);
+    CHECK(strstr(row, "FAILED") && strstr(row, "EDIT"));
+    al_row_text(al_find(&a, "c"), row, sizeof row);
+    CHECK(strstr(row, "rename_function") && strstr(row, "EDIT"));
+    d = al_detail(&a);
+    CHECK(d->len == 0); /* nothing selected */
+    snprintf(a.sel, sizeof a.sel, "a");
+    d = al_detail(&a);
+    CHECK(d->len > 0 && strstr(d->text, "list_functions") && strstr(d->text, "asked by hermes") && strstr(d->text, "filter=ent") && strstr(d->text, "1 function"));
+    CHECK(strstr(d->text, "[") == NULL); /* the whole answer was shown: no "more characters" note */
+    snprintf(a.sel, sizeof a.sel, "nope");
+    CHECK(al_detail(&a)->len == 0);
+
+    /* the running call has no answer yet; when it ends the detail follows (same id, newer rev) */
+    CHECK(al_apply_json(&a, "{\"epoch\":\"e1\",\"rev\":9,\"events\":["
+                            "{\"call\":\"f\",\"tool\":\"open_program\",\"args\":\"path=a.apk\",\"kind\":\"open\",\"state\":\"running\",\"t\":1005,\"ms\":0,\"size\":0,\"preview\":\"\",\"rev\":9}]}") == 1);
+    snprintf(a.sel, sizeof a.sel, "f");
+    CHECK(strstr(al_detail(&a)->text, "still working") && !strstr(al_detail(&a)->text, "Jix answered"));
+    CHECK(al_apply_json(&a, "{\"epoch\":\"e1\",\"rev\":10,\"events\":["
+                            "{\"call\":\"f\",\"tool\":\"open_program\",\"args\":\"path=a.apk\",\"kind\":\"open\",\"state\":\"ok\",\"t\":1005,\"ms\":5000,\"size\":6000,\"preview\":\"Opened a.apk\",\"rev\":10}]}") == 1);
+    d = al_detail(&a);
+    CHECK(strstr(d->text, "Jix answered") && strstr(d->text, "Opened a.apk") && strstr(d->text, "5988 more characters"));
+
+    /* the summary line */
+    al_summary(&a, row, sizeof row);
+    CHECK(strstr(row, "hermes") && strstr(row, "7 calls") && strstr(row, "0 running") && strstr(row, "1 failed"));
+    a.unsupported = 1;
+    al_summary(&a, row, sizeof row);
+    CHECK(strstr(row, "too old"));
+    a.unsupported = 0;
+
+    /* another bridge session: everything is replaced, and the new history is not "new" */
+    CHECK(al_apply_json(&a, "{\"epoch\":\"e2\",\"rev\":1,\"events\":["
+                            "{\"call\":\"z\",\"tool\":\"program_status\",\"args\":\"\",\"kind\":\"read\",\"state\":\"ok\",\"t\":2000,\"ms\":1,\"size\":1,\"preview\":\"\",\"rev\":1}]}") == 1);
+    al_take(&a, &fresh, &edits, &notes);
+    CHECK(a.n == 1 && !al_find(&a, "a") && fresh == 0 && !strcmp(a.epoch, "e2"));
+
+    /* a full log drops the oldest call */
+    {
+        int i;
+        char json[400];
+        for (i = 0; i < AL_MAX_CALLS + 5; i++) {
+            snprintf(json, sizeof json, "{\"epoch\":\"e2\",\"rev\":%d,\"events\":[{\"call\":\"n%d\",\"tool\":\"t\",\"args\":\"\",\"kind\":\"read\",\"state\":\"ok\",\"t\":%d,\"ms\":1,\"size\":1,\"preview\":\"\",\"rev\":%d}]}",
+                     10 + i, i, 3000 + i, 10 + i);
+            CHECK(al_apply_json(&a, json) == 1);
+        }
+        CHECK(a.n == AL_MAX_CALLS && !al_find(&a, "z") && al_find(&a, "n304") && !al_find(&a, "n0") && al_find(&a, "n5"));
+    }
+
+    al_forget(&a);
+    CHECK(a.n == 0 && a.rev == 0 && !a.epoch[0] && !a.primed);
+    al_free(&a);
+}
+
 int main(void)
 {
+    test_activity_log();
     test_textview();
     test_jsonrpc();
     test_mcp();
