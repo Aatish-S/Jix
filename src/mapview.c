@@ -437,7 +437,7 @@ void mv_select(MapView *mv, const char *id)
 {
     cJSON *p;
     if (!id || !id[0]) return;
-    copy(mv->sel_id, sizeof mv->sel_id, id);
+    if (id != mv->sel_id) copy(mv->sel_id, sizeof mv->sel_id, id);   /* mv_poll passes sel_id itself */
     mv->sel_rev++;
     p = cJSON_CreateObject();
     cJSON_AddStringToObject(p, "id", id);
