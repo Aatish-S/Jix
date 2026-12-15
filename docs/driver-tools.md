@@ -41,4 +41,4 @@ as the note and a comment saying where it came from. Everything is journaled and
 ## Caveats
 
 These Ghidra-facing adapters follow the documented API and are tested against a fake of Ghidra's object model and by live tests that
-have not been run yet (see HANDOFF.md). The IOCTL name table is deliberately small.
+have not been run yet. The IOCTL name table is deliberately small.

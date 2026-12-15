@@ -59,8 +59,4 @@ needs `peft`, `trl` and `torch`, which are not installed by default.
 
 ## Notes
 
-- `bridge/rag_experience_buffer.py` is not used: none of its three back ends runs as written
-  (the scikit-learn fallback never fits its vectorizer, the FAISS path has an undefined variable,
-  the Chroma call passes `metadata=` instead of `metadatas=`). `learning/experience_store.py`
-  replaces it.
 - Tests: `py tests\test_learning.py` (fake model server, no Jix, Ghidra or GPU).

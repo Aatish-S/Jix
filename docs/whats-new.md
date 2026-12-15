@@ -43,5 +43,4 @@ requests ([learning.md](learning.md)).
 
 ## Not wired in
 
-`bridge/mcp_server_http_draft.py` and `bridge/rag_experience_buffer.py` are unfinished drafts that nothing uses.
 `bridge/sandbox_runner.py` runs code with the caller's rights (it is not a security sandbox) and nothing calls it yet.

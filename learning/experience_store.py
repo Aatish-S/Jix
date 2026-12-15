@@ -1,8 +1,6 @@
 """A small persistent memory of solved problems, standard library only.
 
-bridge/rag_experience_buffer.py needs ChromaDB, FAISS or scikit-learn and none of
-its three back ends works as written, so the learning loop uses this instead:
-one JSON line per solved problem and a TF-IDF cosine search over the intents.
+It keeps one JSON line per solved problem and runs a TF-IDF cosine search over the intents.
 Embeddings can replace the scoring later; the store's interface stays the same.
 """
 import json

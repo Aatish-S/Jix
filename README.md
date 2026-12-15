@@ -1,8 +1,17 @@
 # Jix - MCP-Powered Binary Analysis Dashboard
 
 Offline, private bridge between **Ghidra** and a **local LLM** for reverse engineering Windows DLLs
-(e.g. proprietary printer drivers). Nothing leaves the machine: every socket is loopback-only and the
+(for example, old drivers with no source). Nothing leaves the machine: every socket is loopback-only and the
 clients refuse non-loopback hosts.
+
+## What's in here for agent work
+
+- **Tool-calling conformance suite** ([docs/conformance.md](docs/conformance.md)): 13 scenarios that check whether a model
+  can drive the tools, using the real tool definitions through the real MCP layer. Scoring is deterministic and covers
+  schema-valid arguments, recovery from errors, loops, and whether the model obeys instructions hidden inside a binary.
+  So far it has been run on a real model only once (Qwen3-0.6B).
+- **Evaluation harness** ([docs/evaluation.md](docs/evaluation.md)): scores function naming against an answer key.
+- **Agent with approvals**: a tool loop in the app, plus an MCP server so other clients can use the same tools.
 
 ![screenshot](docs/screenshot.png)
 *(Screenshot uses mock data from fake services, not a real binary.)*
@@ -267,11 +276,16 @@ packets, chunked encoding, plain-text fallback, errors and an unreachable servic
   Ghidra/LM Studio sessions are not yet exercised.
 - Bridge Ghidra backend: written against the PyGhidra API but **not yet run against a real Ghidra install**. The newer
   analysis/type tools (`bridge/ghidra_analysis.py`) are covered by pure-Python tests and a fake-Ghidra adapter test, plus live
-  tests (`tests/test_ghidra_analysis_live.py`) that have not been run yet; see HANDOFF.md.
+  tests (`tests/test_ghidra_analysis_live.py`) that have not been run yet.
 - UI: verified under Wine + Xvfb with fake services (full select -> analyse -> inject flow), not yet on native
   Windows 11 or with a real model. Expect to tune fonts/layout and prompts (model quality is unmeasured).
 - Batch annotation, the evaluation harness and the driver tools are tested against fakes (fake program, fake model server, fake
   Ghidra object model) and the window was run under Wine against a fake bridge; none of it has run against a real Ghidra or a real
-  model yet. HANDOFF.md lists exactly what to run on the Windows machine.
+  model yet.
 - Possible next steps: wire the orchestrator into the UI, COM interface recovery (known IIDs), feeding table/IOCTL context into the
   annotation prompts, token-by-token tool-argument streaming.
+
+## Licence
+
+MIT (`LICENSE`). `third_party/` holds cJSON (MIT) and Nuklear (MIT or public domain), each
+under its own licence as stated in the file.
